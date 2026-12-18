@@ -304,3 +304,26 @@ def test_cpu_multithreaded_transform_and_fit_no_sigabrt():
     with ThreadPoolExecutor(max_workers=4) as ex:
         outs = list(ex.map(lambda _: m.transform(X[:32]), range(8)))
     assert all(o.shape == (32, 2) and np.isfinite(o).all() for o in outs)
+
+
+@pytest.mark.parametrize("cap", [10, 15, 16])
+def test_partial_fit_frozen_shrink_atlas_updates_k_eff_for_transform_and_reload(cap, tmp_path):
+    """Shrinking atlas_size below/equal to _k_eff during frozen partial_fit must update _k_eff to match routed_idx."""
+    rng = np.random.default_rng(2027)
+    X = rng.normal(size=(70, 10)).astype(np.float32)
+
+    m = MERIDIAN(n_neighbors=15, n_epochs=25, seed=42, device="cpu").fit(X[:50])
+    assert m._k_eff == 15
+    Y0 = m.embedding_.copy()
+    m.partial_fit(X[50:], freeze_reference=True, atlas_size=cap, n_update_epochs=5)
+    assert len(m._X_ref) == cap
+    assert np.array_equal(m.embedding_[:50], Y0)
+    res = m.transform_with_diagnostics(X[:8], compute_ift=False)
+    assert m.n_neighbors == 15 and m._k_eff == min(15, cap - 1)
+    for key in ("Y", "novelty", "in_dist_support", "distortion_kl"):
+        assert np.isfinite(res[key]).all()
+    p = tmp_path / f"shrunk_{cap}.meridian"
+    m.save(str(p))
+    m_ld = MERIDIAN.load(str(p))
+    assert m_ld._k_eff == min(15, cap - 1)
+    np.testing.assert_allclose(m_ld.transform(X[:8]), res["Y"], atol=1e-5, rtol=1e-5)

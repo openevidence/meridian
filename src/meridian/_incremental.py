@@ -351,6 +351,7 @@ def _partial_fit_frozen(model, X_new, *, atlas_size: int, n_update_epochs: int |
         model._ivf_assign = ivf_a_all.detach().cpu()
         model._list_links = links.detach().cpu()
         model._ood_state = fit_ood_state(routed_idx, routed_d)
+        model._k_eff = int(routed_idx.shape[1])
         model._n_ref = len(X_ref_all)
         _refresh_atlas_auxiliary(model, dev)
 
