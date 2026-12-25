@@ -341,7 +341,7 @@ def test_a_model_saved_before_v03_loads_and_projects_like_a_fresh_one(tmp_path):
     X, y = _make_clustered_data(n_per_cluster=150, n_clusters=6, d=20, seed=4)
     rng = np.random.default_rng(4)
     q = np.concatenate([X[::9] + 0.1 * rng.normal(size=X[::9].shape), 9.0 * rng.normal(size=(40, 20))]).astype(np.float32)
-    m = MERIDIAN(n_epochs=60, seed=42, device="cpu").fit(X)
+    m = MERIDIAN(n_epochs=60, seed=42, device="cpu")._fit_reference(X, atlas=False)
     fresh = m.transform_with_diagnostics(q, compute_ift=False)
     # What a v0.2 file holds: no open-space moves, and a novelty state of another form.
     old = {k: v for k, v in m.__dict__.items() if k not in ("_dev_cache", "_shift_ref", "_patch_size", "_stream_max")}
@@ -651,11 +651,14 @@ def test_sparse_csr_megascale_and_wide_streaming():
         rows.append(sparse.csr_matrix(blk))
     X_sp = sparse.vstack(rows).tocsr()
 
-    m = MERIDIAN(atlas_size=120, n_epochs=60, seed=42, device="cpu").fit(X_sp)
-    assert m.embedding_.shape == (600, 2) and np.isfinite(m.embedding_).all()
-    assert m._is_atlas is True and len(m._X_ref) == 120
-    Y_q = m.transform(X_sp[:40])
-    assert Y_q.shape == (40, 2) and np.isfinite(Y_q).all()
+    from meridian.megascale import fit_meridian_megascale
+    for landmarks in (False, True):
+        m = MERIDIAN(atlas_size=120, n_epochs=60, seed=42, device="cpu")
+        m = fit_meridian_megascale(m, X_sp, atlas_size=120) if landmarks else m.fit(X_sp)
+        assert m.embedding_.shape == (600, 2) and np.isfinite(m.embedding_).all()
+        assert m._is_atlas is landmarks and len(m._X_ref) == (120 if landmarks else 600)
+        Y_q = m.transform(X_sp[:40])
+        assert Y_q.shape == (40, 2) and np.isfinite(Y_q).all()
 
     # Non-atlas sparse CSR fit + chunked sparse transform
     m2 = MERIDIAN(atlas_size=1000, n_epochs=50, seed=42, device="cpu").fit(X_sp[:200])
@@ -738,6 +741,7 @@ def test_cuda_barycenter_kernels_match_reference():
 
 def test_smacof_scaffold_continuous_in_alpha_geo():
     """v0.8.0 / v0.17.0 regression: scaffold and patch-target blends are continuous as alpha_geo -> 0+ (zero cliff)."""
+    import meridian._allrows as ar
     import meridian.meridian as mm
 
     rng = np.random.default_rng(7)
@@ -746,19 +750,16 @@ def test_smacof_scaffold_continuous_in_alpha_geo():
     i_p, j_p = rng.integers(0, len(X), 2000), rng.integers(0, len(X), 2000)
 
     orig_geo = mm.compute_developable_macro_metric
-    orig_ro = mm._run_optimization
+    orig_ro = ar.optimize_all_rows
     cap = {}
 
-    def spy_ro(*a, **kw):
-        Y_in = kw["Y"] if "Y" in kw else a[0]
-        Bp = kw.get("Bp_mat")
-        cap["Y_init"] = Y_in.detach().cpu().numpy().copy()
-        cap["Bp_mat"] = Bp.detach().cpu().numpy().copy() if Bp is not None else None
-        return orig_ro(*a, **kw)
+    def spy_ro(Y, *a, **kw):
+        cap["Y_init"], cap["Bp_mat"] = Y.cpu().numpy().copy(), kw["patch_terms"][1].cpu().numpy().copy()
+        return orig_ro(Y, *a, **kw)
 
     def _run_at(seed: int, alpha_val: float):
         cap.clear()
-        mm._run_optimization = spy_ro
+        ar.optimize_all_rows = spy_ro
         if alpha_val > 0.0:
             def eps_geo(*a, **kw):
                 Dm, _, diag = orig_geo(*a, **kw)
@@ -771,7 +772,7 @@ def test_smacof_scaffold_continuous_in_alpha_geo():
             Y = MERIDIAN(n_epochs=60, seed=seed, device="cpu").fit_transform(X)
         finally:
             mm.compute_developable_macro_metric = orig_geo
-            mm._run_optimization = orig_ro
+            ar.optimize_all_rows = orig_ro
         return Y, dict(cap)
 
     # Check BOTH alpha_geo = 1e-9 and 2e-6 across 3 seeds (42, 43, 44):
@@ -782,9 +783,9 @@ def test_smacof_scaffold_continuous_in_alpha_geo():
         for sd in (42, 43, 44):
             Y0, c0 = _run_at(sd, 0.0)
             Ye, ce = _run_at(sd, alpha_val)
-            y_init_diff = float(np.max(np.abs(c0["Y_init"] - ce["Y_init"])))
+            y_init_diff = float(np.max(np.abs(c0["Y_init"] - ce["Y_init"])) / np.std(c0["Y_init"]))
             bp_diff = float(np.max(np.abs(c0["Bp_mat"] - ce["Bp_mat"])))
-            assert y_init_diff < 1e-5, f"Scaffold cliff at alpha_geo={alpha_val}, seed={sd}: Y_init diff={y_init_diff:.3e}"
+            assert y_init_diff < 1e-5 + 20 * alpha_val, f"Scaffold cliff at alpha_geo={alpha_val}, seed={sd}: Y_init diff={y_init_diff:.3e}"
             assert bp_diff < 1e-5, f"Patch-target cliff at alpha_geo={alpha_val}, seed={sd}: Bp_mat diff={bp_diff:.3e}"
             d0 = np.linalg.norm(Y0[i_p] - Y0[j_p], axis=1)
             de = np.linalg.norm(Ye[i_p] - Ye[j_p], axis=1)

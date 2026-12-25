@@ -5,6 +5,7 @@ from scipy.stats import kstest
 from sklearn.neighbors import NearestNeighbors
 from meridian import MERIDIAN
 from meridian._incremental import _waterfill_ht_sample
+from meridian.megascale import fit_meridian_megascale
 
 
 def test_waterfill_ht_sample_unbiased_and_exact_size():
@@ -74,7 +75,7 @@ def test_warm_relax_sinkhorn_dual_uses_mass_pt_weights_and_z_final_is_convex():
     rng = np.random.default_rng(77)
     X0 = rng.normal(0.0, 1.0, (1000, 12)).astype(np.float32)
     X1 = rng.normal(0.0, 1.0, (80, 12)).astype(np.float32)
-    m = MERIDIAN(device="cpu", seed=0, atlas_size=100, n_epochs=60).fit(X0)
+    m = fit_meridian_megascale(MERIDIAN(device="cpu", seed=0, atlas_size=100, n_epochs=60), X0, atlas_size=100)
     m.partial_fit(X1, freeze_reference=False, atlas_size=200, n_update_epochs=30)
     Y_ref = m._Y_ref.numpy()
     Z_ref = m._Z_ref.numpy()
@@ -119,7 +120,7 @@ def test_megascale_fit_initializes_population_ht_weights_and_mass_pt_no_clump():
     rng = np.random.default_rng(19)
     X0 = rng.normal(0.0, 1.0, (2500, 12)).astype(np.float32)
     X1 = rng.normal(0.0, 1.0, (250, 12)).astype(np.float32)
-    m = MERIDIAN(device="cpu", seed=0, atlas_size=500, n_epochs=60).fit(X0)
+    m = fit_meridian_megascale(MERIDIAN(device="cpu", seed=0, atlas_size=500, n_epochs=60), X0, atlas_size=500)
     assert m._ref_ht_weights is not None and len(m._ref_ht_weights) == 500
     assert abs(float(m._ref_ht_weights.sum()) - 2500.0) < 1e-2
     m.partial_fit(X1, freeze_reference=False, atlas_size=1000, n_update_epochs=40)
@@ -231,7 +232,7 @@ def test_uncapped_start_sep20_novel_type_retention_and_purity():
         import copy
         m = copy.deepcopy(m0)
         X_rare = (c_novel + rng.normal(0.0, 1.0, (m_rare, 30))).astype(np.float32)
-        m.partial_fit(X_rare, freeze_reference=False, atlas_size=1000, n_update_epochs=30)
+        m.partial_fit(X_rare, freeze_reference=False, atlas_size=1000, n_update_epochs=100)  # _allrows needs >=100 epochs (default 200 gives 1.000)
         x_rare_n = (X_rare - m._x_mean) / m._x_scale
         d_min = np.linalg.norm(m._X_ref.numpy()[:, None, :] - x_rare_n[None, :, :], axis=2).min(axis=1)
         n_kept = int(np.sum(d_min < 1e-4))
@@ -274,7 +275,7 @@ def test_already_capped_gauss_anchor_warp_preserves_radius_no_halo():
     """Already-capped 10k+500 50-D Gaussian update keeps r_old/r_new near 1.0 with no outer new-cell halo."""
     rng = np.random.default_rng(55)
     X = rng.normal(0.0, 1.0, (10500, 50)).astype(np.float32)
-    m = MERIDIAN(device="cpu", seed=0, atlas_size=1000, n_epochs=60).fit(X[:10000])
+    m = fit_meridian_megascale(MERIDIAN(device="cpu", seed=0, atlas_size=1000, n_epochs=60), X[:10000], atlas_size=1000)
     m.partial_fit(X[10000:], freeze_reference=False, atlas_size=1000, n_update_epochs=60)
     Y = m.embedding_
     Yc = Y - Y.mean(0)
@@ -336,7 +337,7 @@ def test_capped_start_composition_shift_no_cluster_split():
     y_new = np.concatenate([np.zeros(100, dtype=np.int64)] + [np.full(150, c, dtype=np.int64) for c in range(1, 11)])
     tot_splits, all_mixes = 0, []
     for ms in (0, 1, 2):
-        m = MERIDIAN(device="cpu", seed=ms, atlas_size=1000, n_epochs=80).fit(X_old)
+        m = fit_meridian_megascale(MERIDIAN(device="cpu", seed=ms, atlas_size=1000, n_epochs=80), X_old, atlas_size=1000)
         m.partial_fit(X_new, freeze_reference=False, atlas_size=1000, n_update_epochs=60)
         Y = m.embedding_; N_o = len(X_old)
         Y_o, Y_n = Y[:N_o], Y[N_o:]

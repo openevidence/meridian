@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import ctypes
+import os
+from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 
 import numpy as np
@@ -16,23 +18,44 @@ def _checked(result):
         return values[0]
 
 
-@lru_cache(None)
-def _module(device, source, fast_math):
-    """Compile a translation unit once, even if it contains several entry points."""
-    from cuda.bindings import driver, nvrtc
+def _compile(arch: str, source: str, fast_math: bool) -> np.ndarray:
+    """PTX of all kernels in this source."""
+    from cuda.bindings import nvrtc
 
-    major, minor = torch.cuda.get_device_capability(device)
-    options = [f"--gpu-architecture=compute_{major}{minor}".encode()]
-    if fast_math:
-        options.append(b"--use_fast_math")
-    prog = _checked(nvrtc.nvrtcCreateProgram(source.encode(), b"kernels.cu", 0, [], []))
+    options = [f"--gpu-architecture=compute_{arch}".encode()] + ([b"--use_fast_math"] if fast_math else [])
+    prog = _checked(nvrtc.nvrtcCreateProgram(source.encode(), b"meridian.cu", 0, [], []))
     try:
         _checked(nvrtc.nvrtcCompileProgram(prog, len(options), options))
         ptx = bytes(_checked(nvrtc.nvrtcGetPTXSize(prog)))
         _checked(nvrtc.nvrtcGetPTX(prog, ptx))
     finally:
         _checked(nvrtc.nvrtcDestroyProgram(prog))
-    return _checked(driver.cuModuleLoadData(np.frombuffer(ptx, dtype=np.uint8)))
+    return np.frombuffer(ptx, dtype=np.uint8)
+
+
+_AHEAD: dict = {}      # compilations that other threads do or have done
+
+
+def _key(device: int, source: str, fast_math: bool) -> tuple:
+    major, minor = torch.cuda.get_device_capability(device)
+    return f"{major}{minor}", source, fast_math
+
+
+def compile_ahead(device: int, sources) -> None:
+    """Starts to compile kernels, given as (source, fast_math), in other threads, while this one prepares the data for them."""
+    todo = [key for key in (_key(device, *s) for s in sources) if key not in _AHEAD]
+    if todo:
+        pool = ThreadPoolExecutor(min(4, os.cpu_count() or 1), thread_name_prefix="meridian-compile")
+        _AHEAD.update({key: pool.submit(_compile, *key) for key in todo})
+        pool.shutdown(wait=False)
+
+
+@lru_cache(None)
+def _module(device: int, source: str, fast_math: bool):
+    from cuda.bindings import driver
+
+    key = _key(device, source, fast_math)
+    return _checked(driver.cuModuleLoadData(_AHEAD[key].result() if key in _AHEAD else _compile(*key)))
 
 
 @lru_cache(None)

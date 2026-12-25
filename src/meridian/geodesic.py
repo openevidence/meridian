@@ -186,14 +186,48 @@ def _mutual_edges(nb: torch.Tensor) -> tuple[np.ndarray, np.ndarray]:
     return lo[idx].cpu().numpy(), hi[idx].cpu().numpy()
 
 
-def _eig_thick_ratio(ev: torch.Tensor) -> torch.Tensor:
-    """Given sorted eigenvalues along last dim, return sqrt(sum(ev[:-2]) / sum(ev))."""
-    ev = ev.clamp_min(0.0)
-    tot = ev.sum(dim=-1)
-    if ev.shape[-1] <= 2:
-        return torch.zeros_like(tot)
-    rest = ev[..., :-2].sum(dim=-1)
-    return torch.sqrt(rest / tot.clamp_min(1e-12))
+def _two_largest(A: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """The two largest eigenvalues of every positive semidefinite matrix of a batch, ascending, as shares of its trace, and the traces.
+
+    Large ones by Rayleigh-Ritz on a block Krylov space, which is doubled until they no longer change. It starts from two random
+    vectors, so that two equal eigenvalues are both found.
+    """
+    B, n, _ = A.shape
+    trace = A.diagonal(dim1=1, dim2=2).sum(1)
+    A = A / trace.clamp_min(1e-300)[:, None, None]
+    if B * n**3 < 3e7:                                                                   # then all eigenvalues take less time, on the host
+        return torch.linalg.eigvalsh(A.cpu())[:, -2:].clamp_min(0.0).to(A.device), trace
+
+    def unit(v):
+        norm = v.norm(dim=1, keepdim=True)
+        return torch.where(norm > 1e-12, v / norm.clamp_min(1e-300), 0.0)
+    w = torch.randn((n, 2), generator=torch.Generator().manual_seed(0), dtype=A.dtype).to(A.device).expand(B, n, 2)
+    V, AV = w[:, :, :0], w[:, :, :0]
+    top, check, full = None, 8, (n + 1) // 2
+    for step in range(1, full + 1):
+        for _ in range(2):                                                               # once more, for what rounding leaves
+            w = w - V @ (V.transpose(1, 2) @ w)
+        a, b = unit(w[:, :, :1]), w[:, :, 1:]
+        for _ in range(2):
+            b = b - a * (a * b).sum(1, keepdim=True)
+        q = torch.cat([a, unit(b)], 2)
+        w = A @ q
+        V, AV = torch.cat([V, q], 2), torch.cat([AV, w], 2)
+        if step == check or step == full:
+            last, check = top, 2 * check
+            H = (V.transpose(1, 2) @ AV).cpu()                                           # small: a GPU takes longer to start on them
+            top = torch.linalg.eigvalsh(0.5 * (H + H.transpose(1, 2)))[:, -2:].clamp_min(0.0)
+            if last is not None and float((top - last).abs().max()) < 1e-12:
+                break
+    return top.to(A.device), trace
+
+
+def _outside_plane(A: torch.Tensor) -> np.ndarray:
+    """For a batch of scatter matrices, the root of the share of the trace that the two largest eigenvalues leave over."""
+    if A.shape[1] <= 2:
+        return np.zeros(len(A))
+    top, trace = _two_largest(A)
+    return torch.where(trace > 1e-12, (1.0 - top.sum(1)).clamp_min(0.0).sqrt(), 0.0).cpu().numpy()
 
 
 def _batched_patch_thickness(
@@ -235,7 +269,7 @@ def _batched_patch_thickness(
     p_cov = act[cnt_a >= D_x]
     p_gram = act[cnt_a < D_x]
 
-    # 1. Covariance side (D_x <= n_p): sorted size-bucketed bmm + batched GPU eigvalsh (44x faster than CPU LAPACK at K~1k)
+    # 1. Covariance side (D_x <= n_p), in batches of patches of about equal size
     mat_cov_bytes = D_x * D_x * 8
     if len(p_cov) > 0 and dev.type == "cuda" and 2 * mat_cov_bytes <= budget_bytes:
         cc = cnt_sub[p_cov].astype(np.int64)
@@ -267,7 +301,7 @@ def _batched_patch_thickness(
                         s1 = min(p1, s0 + st)
                         xc = X.index_select(0, idx_s[s0:s1]).to(torch.float64) - mu_i
                         cov_1.index_add_(0, torch.zeros((s1 - s0,), device=dev, dtype=torch.long), xc.unsqueeze(2) * xc.unsqueeze(1))
-                    local_thick[pu_i] = float(_eig_thick_ratio(torch.linalg.eigvalsh(cov_1[0])).item())
+                    local_thick[pu_i] = _outside_plane(cov_1)[0]
                     i += 1
                     continue
                 j = i + 1
@@ -290,12 +324,7 @@ def _batched_patch_thickness(
                 sub_p_t = torch.as_tensor(sub_p, device=dev, dtype=torch.long)
                 P = torch.zeros((B, max_n, D_x), device=dev, dtype=torch.float64)
                 P[b_t, r_t] = X.index_select(0, idx_s[p0:p1]).to(torch.float64) - mu_unw.index_select(0, sub_p_t).index_select(0, b_t)
-                cov_t = torch.bmm(P.transpose(1, 2), P)
-                if D_x <= 64 and B < 32:
-                    ev = np.maximum(np.linalg.eigvalsh(cov_t.cpu().numpy()), 0.0)
-                    local_thick[sub_p] = np.sqrt(ev[:, :-2].sum(axis=1) / np.maximum(ev.sum(axis=1), 1e-12))
-                else:
-                    local_thick[sub_p] = _eig_thick_ratio(torch.linalg.eigvalsh(cov_t)).cpu().numpy()
+                local_thick[sub_p] = _outside_plane(torch.bmm(P.transpose(1, 2), P))
                 i = j
 
     # 2. Gram side (n_p < D_x): sort by ascending n_p, zero-pad within size buckets (zero rows preserve non-zero spectrum)
@@ -344,14 +373,7 @@ def _batched_patch_thickness(
                 pr_t = torch.as_tensor(p_rep, device=dev, dtype=torch.long)
                 P = torch.zeros((B, max_n, D_x), device=dev, dtype=torch.float64)
                 P[b_t, r_t] = X.index_select(0, pt_idx).to(torch.float64) - mu_unw.index_select(0, pr_t)
-                G = torch.bmm(P, P.transpose(1, 2))
-                if dev.type == "cuda" and max_n <= 64 and B < 32:
-                    ev = np.maximum(np.linalg.eigvalsh(G.cpu().numpy()), 0.0)
-                    tot = ev.sum(axis=1)
-                    rest = ev[:, :-2].sum(axis=1) if max_n > 2 else np.zeros(B, dtype=np.float64)
-                    local_thick[sub_p] = np.sqrt(rest / np.maximum(tot, 1e-12))
-                else:
-                    local_thick[sub_p] = _eig_thick_ratio(torch.linalg.eigvalsh(G)).cpu().numpy()
+                local_thick[sub_p] = _outside_plane(torch.bmm(P, P.transpose(1, 2)))
                 i = j
 
     return local_thick
@@ -405,11 +427,7 @@ def _batched_centroid_thickness(C_t: torch.Tensor, ii: np.ndarray, sub: csr_matr
             M_sym = torch.bmm(P, P.transpose(1, 2))
         else:
             M_sym = torch.bmm(P.transpose(1, 2), P)
-        if dev.type == "cuda" and M_sym.shape[-1] <= 32 and (b1 - b0) < 32:
-            ev = np.maximum(np.linalg.eigvalsh(M_sym.cpu().numpy()), 0.0)
-            vals[b0:b1] = np.sqrt(ev[:, :-2].sum(axis=1) / np.maximum(ev.sum(axis=1), 1e-12))
-        else:
-            vals[b0:b1] = _eig_thick_ratio(torch.linalg.eigvalsh(M_sym)).cpu().numpy()
+        vals[b0:b1] = _outside_plane(M_sym)
     return float(np.median(vals))
 
 
@@ -476,11 +494,11 @@ def _centroid_1d_deficit(mu_c_np: np.ndarray, sub: csr_matrix, mu_c_t: torch.Ten
         mask_t = (torch.arange(max_d, device=dev).unsqueeze(0) < torch.as_tensor(deg2[ok_u], device=dev).unsqueeze(1)).unsqueeze(2)
         P = torch.where(mask_t, P - mean_t, torch.zeros_like(P))
         M_sym = torch.bmm(P, P.transpose(1, 2)) if max_d <= D_x else torch.bmm(P.transpose(1, 2), P)
-        ev = torch.linalg.eigvalsh(M_sym).clamp_min(0.0).cpu().numpy()
-        valid = ev[:, -1] > 1e-12
+        top, trace = (t.cpu().numpy() for t in _two_largest(M_sym))
+        valid = top[:, 1] * trace > 1e-12
         if not valid.any():
             return 1.0
-        s2_arr = np.clip(ev[valid, -2] / ev[valid, -1], 0.0, 1.0)
+        s2_arr = np.clip(top[valid, 0] / top[valid, 1], 0.0, 1.0)
         s_med = float(np.median(s2_arr))
     else:
         s2_c: list[float] = []
@@ -833,7 +851,8 @@ def compute_developable_macro_metric(
                 e_edge = 0.0
                 a = 0.0
             else:
-                Z = _smacof(G_geo, W_sub, _classical_mds2(G_geo, m_sub, dev=dev), dev=dev)
+                where = dev if len(m_sub) > 128 else None                                # small matrices take less time on the CPU
+                Z = _smacof(G_geo, W_sub, _classical_mds2(G_geo, m_sub, dev=where), dev=where)
                 Dz = _pairdist(Z)
                 dz_u = Dz[iu]
                 e_chart = math.sqrt(float(np.sum((dz_u - g_u) ** 2)) / g_norm2)

@@ -1,4 +1,4 @@
-"""Neighbour graph and attraction for fits in which every row is optimised (CUDA, 2-D maps).
+"""Neighbour graph and attraction for fits in which every row is optimised (2-D maps).
 
 Rows are first re-ordered by inverted list, so that the neighbours of a row lie near it in memory.
 The graph then costs about 0.8 kB per row at k = 60: neighbour ids as int32, affinities as 16-bit
@@ -164,7 +164,7 @@ def _nearest_center(X: torch.Tensor, C: torch.Tensor) -> torch.Tensor:
 def distinct_rows(X: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor] | tuple[None, None]:
     """(first, copy_of): row i equals row first[copy_of[i]], and the rows first are all different, in their old order. (None, None) if no row occurs twice.
 
-    At least four rows are kept; if fewer are different, the others are copies that nothing refers to.
+    At least four rows are kept: if fewer are different, some copies count as different.
     """
     N, dev = len(X), X.device
     gen = torch.Generator(device="cpu").manual_seed(0)
@@ -184,9 +184,10 @@ def distinct_rows(X: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor] | tuple[
     for i in range(0, N, step):                                                         # two different rows with the same key stay apart
         same = (X[i:i + step] == X[source[i:i + step]]).all(1)
         source[i:i + step] = torch.where(same, source[i:i + step], row[i:i + step])
+    copies = (source != row).nonzero().squeeze(1)
+    spare = copies[:max(4 - (N - len(copies)), 0)]
+    source[spare] = spare
     keep = source == row
-    if int(keep.sum()) < 4:
-        keep[(~keep).nonzero().squeeze(1)[:4 - int(keep.sum())]] = True
     return keep.nonzero().squeeze(1), (keep.cumsum(0) - 1)[source]
 
 
@@ -197,7 +198,7 @@ def merge_rows(x: torch.Tensor, query: torch.Tensor, cand: torch.Tensor, first: 
     for b in range(0, len(cand), _TILE):
         part = cand[b:b + _TILE]
         c2 = part.square().sum(1)
-        step = max(1, (1 << 25) // len(part))
+        step = max(1, (1 << (25 if x.is_cuda else 21)) // len(part))                    # on the CPU the products stay in the cache
         for a in range(0, len(x), step):
             q = query[a:a + step]
             if not _launch_ex(_SEARCH, b"merge_nearest", (x[a:a + step] @ part.T, q, x2[a:a + step], c2, D, I), (len(q), len(part), k, first + b), len(q), 256):
@@ -246,7 +247,7 @@ def _query_lists(Q: torch.Tensor, C: torch.Tensor, probes: int) -> tuple[torch.T
 
 
 class ListSearch:
-    """The k rows of X nearest to a query, by exact distances to the rows of the inverted lists nearest to it (CUDA).
+    """The k rows of X nearest to a query, by exact distances to the rows of the inverted lists nearest to it.
 
     X: the rows in the order of their lists; lists: the list of every row, ascending; centers: the centre of every list;
     probes: number of lists searched for a query.
@@ -293,11 +294,11 @@ class ListSearch:
         return self._within_lists(Q, tab, k)
 
     def _within_lists(self, Q: torch.Tensor, tab: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Tensor]:
-        ids = scan_lists(self.X, Q, tab, self.ends, k, _SEARCH, x2_cache=self._x2_cache)
+        ids = scan_lists(self.X, Q, tab, self.ends, k, _SEARCH, x2_cache=self._x2_cache) if Q.is_cuda else self._scan_on_cpu(Q, tab, k)
         short = (ids < 0).any(1).nonzero().flatten()
         if len(short):  # selected lists hold fewer than k rows; compare with all rows
             ends = self.ends.new_tensor([0, len(self.X)])
-            ids[short] = scan_lists(self.X, Q[short], tab.new_zeros((len(short), 1)), ends, k, _SEARCH, x2_cache=self._x2_cache)
+            ids[short] = scan_lists(self.X, Q[short], tab.new_zeros((len(short), 1)), ends, k, _SEARCH, x2_cache=self._x2_cache) if Q.is_cuda else self._among_all(Q[short], k)[0]
         # Public distances use the same final norm and reference-id tie rule as before.
         ids = ids.sort(dim=1).values
         d = Q.new_empty((len(Q), k))
@@ -306,6 +307,34 @@ class ListSearch:
             d[a:a + step] = (Q[a:a + step, None] - self.X[ids[a:a + step]]).norm(dim=2)
         d, at = d.sort(dim=1, stable=True)
         return ids.gather(1, at), d
+
+    def _scan_on_cpu(self, Q: torch.Tensor, tab: torch.Tensor, k: int) -> torch.Tensor:
+        """What scan_lists returns on a GPU: the k nearest rows in the lists of tab by double distances, equal ones by id; -1 where there are fewer.
+
+        Single precision offers 2 k rows. Where its rounding can have hidden a nearer one, the lists are read again in double precision. With b the distance
+        of a query from the farthest centre of its lists, the error of a squared distance s is at most 4 g s if the row is farther than 3 b from its centre,
+        and 16 g b^2 if not.
+        """
+        from ._kernels_cpu import run
+
+        M, D, wide = len(Q), Q.shape[1], 2 * k
+        g = min((D + 6) * torch.finfo(torch.float32).eps, 0.5)
+        low, offer = torch.full((M, wide), float("inf")), torch.full((M, wide), -1, dtype=torch.int32)
+        self.merge(Q, tab, low, offer, first_id=M)                                       # above the numbers of the queries: the kernel skips a row with the query's own
+        ids, unsure = torch.empty((M, k), dtype=torch.int64), torch.empty(M, dtype=torch.bool)
+        step = max(1, (1 << 22) // (max(wide, tab.shape[1]) * D))
+        for a in range(0, M, step):
+            some = slice(a, a + step)
+            q, i = Q[some, None].double(), (offer[some].long() - M).sort(dim=1).values
+            d, at = (self.X[i.clamp_min(0)] - q).square_().sum(2).masked_fill_(i < 0, float("inf")).sort(dim=1, stable=True)
+            ids[some] = torch.where(d[:, :k] < float("inf"), i.gather(1, at[:, :k]), -1)
+            b2 = (self.centers[tab[some].long()] - q).square_().sum(2).amax(1)
+            last = low[some, -1].double()                                                # every row that is not offered is at least as far, in single precision
+            unsure[some] = (last < float("inf")) & ~(last - 4.0 * g / (1.0 - g) * torch.maximum(last, 4.0 * b2) > d[:, k - 1])
+        again = unsure.nonzero().flatten()
+        if len(again):
+            run(b"nearest_in_lists", (self.X.contiguous(), Q.contiguous(), again, tab, self.ends, ids), (len(again), tab.shape[1], k))
+        return ids
 
     def _among_all(self, Q: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Tensor]:
         """Search over all rows in double precision."""
@@ -365,7 +394,7 @@ def probe_knn(X: torch.Tensor, k: int, *, seed: int) -> tuple[torch.Tensor, torc
     while done < L:
         goal = min(goal, L)
         while done < goal:
-            tab = nearest_lists(done, min(done + wide, goal))
+            tab = nearest_lists(done, min(done + (wide if done else 1), goal))          # a row's own list first: the others then change little
             for a in range(0, tab.shape[1], at_once):
                 found.merge(X, tab[:, a:a + at_once], D, I)
             done += tab.shape[1]
@@ -466,15 +495,24 @@ class SharedNeighborGraph:
         return (W + W.T) / (2.0 * self.N)
 
     @torch.no_grad()
-    def row_mass(self, step: int = 1 << 17) -> torch.Tensor:
-        """p_i = sum_j p_ij; sums to 1."""
+    def _sum(self, power: int, step: int = 1 << 17) -> torch.Tensor:
+        """For every row i, sum_j (N p_ij)^power."""
         out = []
         for a in range(0, self.N, step):
             ptr = self.ptr[a:a + step + 1]
             cum = torch.zeros(int(ptr[-1] - ptr[0]) + 1, device=ptr.device, dtype=torch.float64)
-            cum[1:] = _decode(self.rev_w[ptr[0]:ptr[-1]]).cumsum(0, dtype=torch.float64)
-            out.append(_decode(self.w[a:a + step]).sum(1, dtype=torch.float64) + cum[ptr[1:] - ptr[0]] - cum[ptr[:-1] - ptr[0]])
-        return (torch.cat(out) / self.N).float()
+            cum[1:] = _decode(self.rev_w[ptr[0]:ptr[-1]]).pow_(power).cumsum(0, dtype=torch.float64)
+            out.append(_decode(self.w[a:a + step]).pow_(power).sum(1, dtype=torch.float64) + cum[ptr[1:] - ptr[0]] - cum[ptr[:-1] - ptr[0]])
+        return torch.cat(out)
+
+    def row_mass(self) -> torch.Tensor:
+        """p_i = sum_j p_ij; sums to 1."""
+        return (self._sum(1) / self.N).float()
+
+    def held(self, step: int = 1 << 17) -> float:
+        """Rows that the affinities hold: sum_j (p_ij / max_j p_ij)^2 at the median row. A kernel of the map with their shape holds as many."""
+        top = torch.cat([_decode(self.w[a:a + step]).amax(1) for a in range(0, self.N, step)])
+        return max(float((self._sum(2) / top.double().square().clamp_min(1e-30)).median()), 1.0)
 
     def attract(self, Y: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
         """Gradient 4 sum_j p_ij (y_i - y_j) q_ij into out."""

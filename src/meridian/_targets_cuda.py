@@ -1,4 +1,4 @@
-"""Global-order force of the macro patches on every row, with one byte per (patch, row) pair of a component (CUDA, 2-D maps).
+"""Global-order force of the macro patches on every row, with one byte per (patch, row) pair of a component (2-D maps).
 
 Same targets and same gradient as `_population.build_population_state` and `pop_grad_cuda`: for each
 level (the whole map, then the weakly linked components of the patch graph) the map distance
@@ -22,7 +22,7 @@ _SRC = r"""
 // sums (per row): w a, w a^2, w T, w T a with a = sqrt(r) - sqrt(r0) free of cancellation
 extern "C" __global__ void patch_pull(const float2* __restrict__ Y, const float2* __restrict__ Z, const float* __restrict__ var, const float* __restrict__ q,
     const unsigned char* __restrict__ code, const long long* __restrict__ base, const int* __restrict__ comp_row, const int* __restrict__ first, const int* __restrict__ member,
-    const float* __restrict__ decode, const float* __restrict__ fit, const float* __restrict__ weight, float* __restrict__ out, float* __restrict__ sums, const int N, const float b2) {
+    const float* __restrict__ decode, const float* __restrict__ fit, const float* __restrict__ weight, float* __restrict__ out, float* __restrict__ sums, const int N, const float b2, const float root) {
     const long long i = (long long)blockIdx.x * 256 + threadIdx.x;
     if (i >= N) return;
     const int c = comp_row[i];
@@ -30,8 +30,8 @@ extern "C" __global__ void patch_pull(const float2* __restrict__ Y, const float2
     s[0] = s[1] = s[2] = s[3] = 0.f;
     if (c < 0) return;
     const unsigned char* at = code + base[blockIdx.x] + threadIdx.x;
-    const float lo = decode[2 * c], step = decode[2 * c + 1], mean_T = fit[3 * c], slope = fit[3 * c + 1], mean_a = fit[3 * c + 2];
     const float r0 = sqrtf(b2), a0 = sqrtf(r0);
+    const float lo = decode[2 * c], step = decode[2 * c + 1], mean_T = fit[3 * c], slope = fit[3 * c + 1] / root, mean_a = (fit[3 * c + 2] + a0) * root - a0;
     const float2 y = Y[i];
     const int begin = first[c], n = first[c + 1] - begin;
     float gx = 0.f, gy = 0.f, s0 = 0.f, s1 = 0.f, s2 = 0.f, s3 = 0.f;
@@ -48,16 +48,36 @@ extern "C" __global__ void patch_pull(const float2* __restrict__ Y, const float2
     const float m = weight[i] / (float)N;
     out[2 * i] += m * gx; out[2 * i + 1] += m * gy;
 }
+// The rows' sums, over every component. At most 512 components.
+extern "C" __global__ void component_sums(const float* __restrict__ sums, const int* __restrict__ comp_row, double* __restrict__ total, const int N, const int nc) {
+    __shared__ double s[4 * 512];
+    const int t = threadIdx.x;
+    for (int j = t; j < 4 * nc; j += 256) s[j] = 0.0;
+    __syncthreads();
+    const long long i = (long long)blockIdx.x * 256 + t;
+    if (i < N && comp_row[i] >= 0) for (int j = 0; j < 4; ++j) atomicAdd(&s[4 * comp_row[i] + j], (double)sums[4 * i + j]);
+    __syncthreads();
+    for (int j = t; j < 4 * nc; j += 256) if (s[j] != 0.0) atomicAdd(&total[j], s[j]);
+}
+// fit: per component the mean of T, the slope of T on a, and the mean of a. A component in one place has no slope.
+extern "C" __global__ void regress(const double* __restrict__ total, const double* __restrict__ n_row, float* __restrict__ fit, const int nc) {
+    const int c = blockIdx.x * 256 + threadIdx.x;
+    if (c >= nc) return;
+    const double n = n_row[c], a = total[4 * c] / n, aa = total[4 * c + 1] / n, T = total[4 * c + 2] / n, Ta = total[4 * c + 3] / n, spread = aa - a * a;
+    fit[3 * c] = (float)T;
+    fit[3 * c + 1] = spread <= 1e-10 * fmax(aa, 1e-24) ? 0.f : (float)((Ta - a * T) / fmax(spread, 1e-30));
+    fit[3 * c + 2] = (float)a;
+}
 // Change of the potential of this force, times N, when row[r] moves from A[r] to B[r] while the regression stays as it is.
 extern "C" __global__ void patch_change(const float2* __restrict__ A, const float2* __restrict__ B, const int* __restrict__ row, const float2* __restrict__ Z, const float* __restrict__ var,
     const float* __restrict__ q, const unsigned char* __restrict__ code, const long long* __restrict__ base, const int* __restrict__ comp_row, const int* __restrict__ first,
-    const int* __restrict__ member, const float* __restrict__ decode, const float* __restrict__ fit, const float* __restrict__ weight, float* __restrict__ out, const int n_row, const float b2) {
+    const int* __restrict__ member, const float* __restrict__ decode, const float* __restrict__ fit, const float* __restrict__ weight, float* __restrict__ out, const int n_row, const float b2, const float root) {
     const long long r = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     if (r >= n_row) return;
     const int i = row[r], c = comp_row[i];
     if (c < 0) return;
     const unsigned char* at = code + base[i / 256] + i % 256;
-    const float lo = decode[2 * c], step = decode[2 * c + 1], mean_T = fit[3 * c], slope = fit[3 * c + 1], mean = fit[3 * c + 2] + sqrtf(sqrtf(b2));
+    const float lo = decode[2 * c], step = decode[2 * c + 1], mean_T = fit[3 * c], slope = fit[3 * c + 1] / root, mean = (fit[3 * c + 2] + sqrtf(sqrtf(b2))) * root;
     const int begin = first[c], n = first[c + 1] - begin;
     float s = 0.f;
     for (int m = 0; m < n; ++m) {
@@ -77,7 +97,7 @@ class PatchTargets:
 
     @torch.no_grad()
     def __init__(self, X, lm_idx, B_vals, L, w_iso, levels, D_init=None, alpha_pt=None, b2=1.0, block=1 << 22):
-        self.N, self.L, self.b2 = len(X), int(L), float(b2)
+        self.N, self.L, self.b2, self.root = len(X), int(L), float(b2), 1.0
         step = max(1, block // self.L)
         self.sums = torch.empty((self.N, 4), device=X.device)
         dist, q = self._input_distances(X, lm_idx, B_vals, float(w_iso), D_init, alpha_pt, step)
@@ -85,15 +105,7 @@ class PatchTargets:
 
     def rescaled(self, factor: float) -> None:
         """The map was enlarged by this factor: the regression of the previous call goes with it. Roots of distances, a + b2^(1/4), grow with the root of the factor."""
-        root, a0 = factor ** 0.5, self.b2 ** 0.25
-        for lv in self.levels:
-            mean_T, slope, mean_a = lv["fit"].unbind(1)
-            lv["fit"] = torch.stack([mean_T, slope / root, (mean_a + a0) * root - a0], 1).contiguous()
-
-    def reset(self) -> None:
-        """Forget the regression of the previous call (the map was rescaled)."""
-        for lv in self.levels:
-            lv["fresh"] = False
+        self.root *= factor ** 0.5
 
     def _input_distances(self, X, lm_idx, B_vals, w_iso, D_init, alpha_pt, step):
         """dist(a) -> root mean square distance from the rows a: a + step to every patch, and the weight of its rank."""
@@ -221,13 +233,14 @@ class PatchTargets:
 
     @torch.no_grad()
     def __call__(self, Y: torch.Tensor, Z: torch.Tensor, var: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
-        """The regression of a on T uses the sums of the previous call; after a reset the pass is run twice."""
+        """The regression of a on T uses the sums of the previous call; the first time the pass is run twice."""
         for lv in self.levels:
             if not lv["fresh"]:
                 self._pass(lv, Y, Z, var, torch.empty_like(out))
         out.zero_()
         for lv in self.levels:
-            self._pass(lv, Y, Z, var, out)
+            self._pass(lv, Y, Z, var, out, self.root)
+        self.root = 1.0
         return out
 
     @staticmethod
@@ -240,23 +253,19 @@ class PatchTargets:
         out = torch.zeros(len(row), device=A.device)
         for lv in self.levels:
             if not _launch_ex(_SRC, b"patch_change", (A, B, row, Z, var, *self._table(lv), out),
-                              (len(row), self.b2), (len(row) + 255) // 256, 256, fast_math=True):
+                              (len(row), self.b2, self.root), (len(row) + 255) // 256, 256, fast_math=True):
                 raise RuntimeError("CUDA kernel launch failed")
         return out
 
-    def _pass(self, lv, Y, Z, var, out) -> None:
-        if not _launch_ex(_SRC, b"patch_pull", (Y, Z, var, *self._table(lv), out, self.sums), (self.N, self.b2),
+    def _pass(self, lv, Y, Z, var, out, root: float = 1.0) -> None:
+        if not _launch_ex(_SRC, b"patch_pull", (Y, Z, var, *self._table(lv), out, self.sums), (self.N, self.b2, root),
                           (self.N + 255) // 256, 256, fast_math=True):
             raise RuntimeError("CUDA kernel launch failed")
-        if lv["nc"] == 1:
-            m = self.sums.sum(0, dtype=torch.float64, keepdim=True)
-        else:
-            m = torch.zeros((lv["nc"], 4), device=Y.device, dtype=torch.float64)
+        nc, total = lv["nc"], torch.zeros((lv["nc"], 4), device=Y.device, dtype=torch.float64)
+        ok = nc > 512 or _launch_ex(_SRC, b"component_sums", (self.sums, lv["row"], total), (self.N, nc), (self.N + 255) // 256, 256, fast_math=True)
+        if nc > 512:
             for a in range(0, self.N, 1 << 22):
-                m.index_add_(0, lv["row"][a:a + (1 << 22)].clamp_min(0), self.sums[a:a + (1 << 22)].double())
-        m = m / lv["n_row"][:, None]
-        spread = m[:, 1] - m[:, 0].square()
-        flat = spread <= 1e-10 * m[:, 1].clamp_min(1e-24)                                             # a component in one place has no slope (as in pop_grad_cuda)
-        slope = torch.where(flat, torch.zeros_like(spread), (m[:, 3] - m[:, 0] * m[:, 2]) / spread.clamp_min(1e-30))
-        lv["fit"] = torch.stack([m[:, 2], slope, m[:, 0]], 1).float().contiguous()
+                total.index_add_(0, lv["row"][a:a + (1 << 22)].clamp_min(0), self.sums[a:a + (1 << 22)].double())
+        if not (ok and _launch_ex(_SRC, b"regress", (total, lv["n_row"], lv["fit"]), (nc,), (nc + 255) // 256, 256, fast_math=True)):
+            raise RuntimeError("CUDA kernel launch failed")
         lv["fresh"] = True

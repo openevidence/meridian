@@ -1,4 +1,4 @@
-"""Moves of whole pieces of a map along their links, kept when the objective falls (CUDA, 2-D maps).
+"""Moves of whole pieces of a map along their links, kept when the objective falls (2-D maps).
 
 A gradient cannot carry a small island past others that lie between it and its relatives, nor a lone row back
 over a void. A move can.
@@ -8,9 +8,10 @@ from __future__ import annotations
 import torch
 
 from ._opt_cuda import _launch_ex
-from ._repulsion_cuda import _MAX_PAIRS
 
+_LARGEST = 8192        # rows of a piece that may move
 _TRIES = 8             # places tried per piece and call
+_AT_ONCE = 1 << 20     # rows whose places are tried together
 
 _SRC = r"""
 __device__ __forceinline__ float decode(const unsigned short u) { const float x = (float)u * (1.f / 65535.f); return x * x; }
@@ -117,15 +118,15 @@ class Moves:
         return piece, torch.bincount(piece)
 
     @torch.no_grad()
-    def __call__(self, Y, vel, push, scales, count: float, rho: float, far: list[float], own: float, w_order: float) -> int:
+    def __call__(self, Y, vel, push, scales, count: float, rho: float, far: list[float], w_order: float) -> int:
         """Tries _TRIES places for half of the pieces, moves each to the best one if the objective falls there, and returns the number of rows moved.
 
         A place is beside a row that is linked to a row of the piece, both drawn at random. A piece holds together by near links that are intact: no longer
         than the radius that holds as many rows as an affinity shell. Pieces of more rows than the kernel holds stay: they were placed when it was wider.
 
         push: CauchyRepulsion2D; scales: CoarseScales or None; count: rows under the kernel at the median row. rho: factor of the attraction; far: weights
-        of the levels of far links relative to the near ones. own: see GlobalOrder; w_order: factor of its force. A piece of m rows feels the global order
-        as single rows do (own), and of the rest a share m / (m + affinity shell): what one row knows of the global order is mostly noise.
+        of the levels of far links relative to the near ones; w_order: factor of the global-order force. A piece of m rows feels the global order
+        as single rows do, and of the rest a share m / (m + affinity shell): what one row knows of the global order is mostly noise.
         """
         graph, links, gen, N, dev = self.graph, self.links, self.gen, len(Y), Y.device
         piece, size = self.pieces(Y, graph.k / count)
@@ -133,61 +134,71 @@ class Moves:
         center = torch.zeros((P, 2), device=dev).index_add_(0, piece, Y) / size[:, None]
         spread = torch.zeros(P, device=dev).index_add_(0, piece, (Y - center.index_select(0, piece)).square().sum(1)) / size
         radius = (2.0 * spread + 1.0 / count).sqrt_()                                            # of a disc with this spread, and at least the room of one row
-        free = (size <= min(count, _MAX_PAIRS)) & (size < N) & (torch.rand(P, device=dev, generator=gen) < 0.5)       # half of them stay, so that two never swap places
+        free = (size <= min(count, _LARGEST)) & (size < N) & (torch.rand(P, device=dev, generator=gen) < 0.5)       # half of them stay, so that two never swap places
         row = free.index_select(0, piece).nonzero().squeeze(1)
         n = len(row)
         if n == 0:
             return 0
         row = row[piece[row].argsort(stable=True)]
-        of, row32 = piece[row].long(), row.to(torch.int32)
+        of = piece[row].long()
         ends = torch.zeros(P + 1, device=dev, dtype=torch.int32)
         ends[1:] = torch.bincount(of, minlength=P).cumsum(0)
-        first, last = ends[of], ends[of + 1]
         A = Y[row].contiguous()
-        share = own + (1.0 - own) * size / (size + graph.k)
-        del size, spread, free, ends
+        if self.order is not None:
+            own = self.order.own(count)
+            share = own + (1.0 - own) * size / (size + graph.k)
+        del size, spread, free
 
         now = [(0.0, 1.0)] * links.levels if scales is None else scales.now
-        far = far or [0.0] * links.levels
         far_mass = sum(far)
         weight, kept, width2 = (torch.tensor(v, device=dev, dtype=torch.float32) if links.levels else None for v in (far, [w / rho for w, _ in now], [s * s for _, s in now]))
         table = (links.to, links.ptr, links.rev, links.rev_level) if links.levels else (None,) * 4
         shape = (links.to.shape[1], links.s) if links.levels else (0, 1)
+        m = _TRIES                                                                               # places tried at once: all, or fewer if they are many rows
+        while m > 1 and m * n > _AT_ONCE:
+            m //= 2
+        parts = range(0, _TRIES, m)
         steps, has = torch.zeros((_TRIES, P, 2), device=dev), torch.zeros((_TRIES, P), device=dev, dtype=torch.bool)
-        for t in range(_TRIES):
-            target = graph.idx[row, torch.randint(0, graph.k, (n,), device=dev, generator=gen)]
+        rand = lambda *shape: torch.rand(shape, device=dev, generator=gen)
+        some = lambda high: torch.randint(0, high, (m, n), device=dev, generator=gen)
+        for t in parts:
+            target = graph.idx[row, some(graph.k)]
             if far_mass > 0.0:                                                                   # near or far in proportion to the weights
-                level = torch.multinomial(weight, n, replacement=True, generator=gen)
-                other = links.to[row, level * links.s + torch.randint(0, links.s, (n,), device=dev, generator=gen)]
-                target = torch.where(torch.rand(n, device=dev, generator=gen) < far_mass / (1.0 + far_mass), other, target)
-                del level, other
-            ticket = (torch.randint(0, 1 << 31, (n,), device=dev, generator=gen) << 32) + torch.arange(n, device=dev)
-            ticket = torch.where(piece.index_select(0, target) != of, ticket, -1)
-            drawn = torch.full((P,), -1, device=dev, dtype=torch.int64).scatter_reduce_(0, of, ticket, "amax")           # one link of the piece that leaves it
-            has[t] = drawn >= 0
-            target = target[(drawn & 0xFFFFFFFF).clamp_max_(n - 1)]
+                level = torch.multinomial(weight, m * n, replacement=True, generator=gen).view(m, n)
+                target = torch.where(rand(m, n) < far_mass / (1.0 + far_mass), links.to[row, level * links.s + some(links.s)], target)
+                del level
+            ticket = (some(1 << 31) << 32) + torch.arange(n, device=dev)
+            ticket = torch.where(piece[target] != of, ticket, -1)
+            drawn = torch.full((m, P), -1, device=dev, dtype=torch.int64).scatter_reduce_(1, of.expand(m, n), ticket, "amax")             # one link of the piece that leaves it
+            has[t:t + m] = drawn >= 0
+            target = target.gather(1, (drawn & 0xFFFFFFFF).clamp_max_(n - 1))
             del ticket, drawn
-            angle = 2.0 * torch.pi * torch.rand(P, device=dev, generator=gen)
-            steps[t] = (Y.index_select(0, target) + radius[:, None] * torch.stack([angle.cos(), angle.sin()], 1) - center) * has[t][:, None]
+            angle = 2.0 * torch.pi * rand(m, P)
+            steps[t:t + m] = (Y[target] + radius[:, None] * torch.stack([angle.cos(), angle.sin()], 2) - center) * has[t:t + m, :, None]
 
-        change, part = torch.empty((_TRIES, n), device=dev), torch.empty(n, device=dev)          # of the objective, times N / 2, by every row and place
-        places = lambda: ((t, (A + steps[t][of]).contiguous()) for t in range(_TRIES))
+        # Of the objective, times N / 2, by every row and place
+        change, part = torch.empty((_TRIES, n), device=dev), torch.empty(m * n, device=dev)
+        rows, From = row.repeat(m), A.repeat(m, 1)
+        rows32, block = rows.to(torch.int32), n * torch.arange(m, device=dev, dtype=torch.int32)[:, None]
+        first, last = (ends[of] + block).view(-1), (ends[of + 1] + block).view(-1)
+        places = lambda: ((slice(t, t + m), (A + steps[t:t + m, of]).view(-1, 2).contiguous()) for t in parts)
         for t, B in places():
-            _run(b"link_change", (Y, B, row32, piece, graph.idx, graph.w, graph.ptr, graph.rev, graph.rev_w, *table, weight, kept, width2, part), (n, graph.k, *shape), n)
-            change[t] = rho * part
-        for w, width, main in [(1.0, 1.0, True)] + [(w, width, False) for w, width in now if w > 0.0]:                  # one scale at a time: only one field is kept
-            push(Y / width, keep=True, normalised=main)
+            _run(b"link_change", (Y, B, rows32, piece, graph.idx, graph.w, graph.ptr, graph.rev, graph.rev_w, *table, weight, kept, width2, part), (m * n, graph.k, *shape), m * n)
+            change[t] = rho * part.view(m, n)
+        fields = [(push, 1.0, 1.0)] + ([] if scales is None else [(p, w, width) for p, (w, width) in zip(scales.pushes, now) if w > 0.0])
+        for i, (p, w, width) in enumerate(fields):                                               # one scale at a time: only one field is kept
+            p(Y / width, keep=True, normalised=i == 0)
             for t, B in places():
-                _run(b"own_part", (A, B, first, last, part), (n, width * width), n)
-                change[t].add_(push.cost(B / width, row, part), alpha=w)
-            push.release()
+                _run(b"own_part", (From, B, first, last, part), (m * n, width * width), m * n)
+                change[t].add_(p.cost(B / width, rows, part).view(m, n), alpha=w)
+            p.release()
         if self.order is not None:
             self.order.locate_patches(Y)
             for t, B in places():
-                change[t].addcmul_(share[of], self.order.change(A, B, row32), value=0.5 * w_order)
+                change[t].addcmul_(share[of], self.order.change(From, B, rows32).view(m, n), value=0.5 * w_order)
         total = torch.zeros((_TRIES, P), device=dev).index_add_(1, of, change).masked_fill_(~has, 0.0)
         best, which = total.min(0)
         moved = (best < 0.0)[of]
         Y[row] = torch.where(moved[:, None], A + steps[which, torch.arange(P, device=dev)][of], A)
-        vel[row[moved]] = 0.0
+        vel[row] *= ~moved[:, None]
         return int(moved.sum())

@@ -1,4 +1,4 @@
-"""Links of a row to rows far beyond its nearest neighbours: samples of its neighbourhoods at wider scales (CUDA, 2-D maps).
+"""Links of a row to rows far beyond its nearest neighbours: samples of its neighbourhoods at wider scales (2-D maps).
 
 A wide kernel pushes groups of rows apart, and links to the nearest rows, all short, cannot answer that push: while
 the map unfolds, links as long as the kernel do. Once the kernel is narrower than a level reaches, the level goes on
@@ -6,7 +6,8 @@ as a scale of its own, under a kernel as wide as it reaches (see `CoarseScales`)
 
 Level l = 1, 2, ... splits all rows at random into teams, so many that the s nearest team mates of a row lie
 among its 4 k 4^l nearest rows. A row has s links per level, all of the same weight, and every row is a
-target as often as any other.
+target as often as any other. The levels are the steps of a sum over all scales: finer or coarser steps, with a
+weight in proportion to their logarithm, give the same map.
 """
 from __future__ import annotations
 
@@ -17,14 +18,17 @@ import torch
 from ._graph_cuda import _FIRST_LISTS, _squared_distances
 from ._opt_cuda import _launch_ex
 
+_STEP = 4.0            # factor between the reaches of neighbouring levels
+_W_SCALE = 1.0 / 6.0   # weight of the scales beyond the nearest neighbours, for every factor 4 of reach
 _ENOUGH = 4.0          # rows searched for the mates of a level, over the rows within its reach
 
 _SRC = r"""
 // The s nearest team mates of row i in the inverted lists nearest to its own, until these hold `enough` rows. Tickets are a random numbering of all rows, a team is a range of
-// tickets, and member holds the rows of every list by ascending ticket. A place without a mate gets i itself: such a link exerts no force.
+// tickets, and member holds the rows of every list by ascending ticket. A place without a mate gets i itself: such a link exerts no force. stretch2: how much longer the way between
+// two patches is along the data than straight, squared; null if there is no difference.
 extern "C" __global__ void team_mates(const float* __restrict__ X, const int* __restrict__ list, const int* __restrict__ start, const int* __restrict__ near,
-    const int* __restrict__ member, const int* __restrict__ member_ticket, const int* __restrict__ ticket, int* __restrict__ to,
-    const int N, const int D, const int n_near, const int first, const float enough, const int n_team, const int s, const int offset, const int m) {
+    const int* __restrict__ member, const int* __restrict__ member_ticket, const int* __restrict__ ticket, const int* __restrict__ patch, const float* __restrict__ stretch2, int* __restrict__ to,
+    const int N, const int D, const int n_near, const int first, const float enough, const int n_team, const int s, const int offset, const int m, const int n_patch) {
     const long long r = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     if (r >= N) return;
     const long long i = member[r];                       // neighbouring threads: rows of one list and mostly of one team, which read the same candidates
@@ -46,6 +50,7 @@ extern "C" __global__ void team_mates(const float* __restrict__ X, const int* __
             const float* z = X + (long long)c * D;
             float d = 0.f;
             for (int b = 0; b < D; ++b) { const float e = x[b] - z[b]; d += e * e; }
+            if (stretch2) d *= stretch2[(long long)patch[i] * n_patch + patch[c]];
             if (d >= best[s - 1]) continue;
             int b = s - 1;
             for (; b > 0 && best[b - 1] > d; --b) { best[b] = best[b - 1]; id[b] = id[b - 1]; }
@@ -80,16 +85,20 @@ extern "C" __global__ void attract_far(const float2* __restrict__ Y, const int* 
 
 
 def level_sizes(N: int, k: int) -> tuple[int, int]:
-    """Number of levels, and links per row in each: a level needs four times as many rows as it reaches, and all together have about k links."""
-    levels = max(0, math.floor(math.log(N / (16.0 * k), 4) + 1e-9))
+    """Number of levels, and links per row in each: the longest links reach at most all rows, and all levels together have about k links."""
+    levels = max(0, math.floor(math.log(N / (4.0 * k), _STEP) + 1e-9))
     return levels, math.ceil(k / max(levels, 1))
 
 
 class FarLinks:
-    """X: rows in the order of their inverted lists; lists: the list of every row. The longest links reach up to a quarter of the rows."""
+    """X: rows in the order of their inverted lists; lists: the list of every row.
+
+    On a rolled-up sheet the nearest rows of a wide neighbourhood lie on other turns of the roll. stretch[P, Q] tells how much longer the way
+    from patch P to patch Q is along the data than straight, and distances between rows are stretched like those of their patches.
+    """
 
     @torch.no_grad()
-    def __init__(self, X: torch.Tensor, lists: torch.Tensor, k: int, *, seed: int):
+    def __init__(self, X: torch.Tensor, lists: torch.Tensor, k: int, *, seed: int, patch: torch.Tensor | None = None, stretch: torch.Tensor | None = None):
         (N, D), dev = X.shape, X.device
         self.N, self.k = N, k
         self.levels, self.s = level_sizes(N, k)
@@ -108,14 +117,23 @@ class FarLinks:
             center.index_add_(0, lists[a:a + step], X[a:a + step].double())
         center /= size.clamp_min(1)[:, None]
         n_near = min(len(size), _FIRST_LISTS + 4 * math.ceil(_ENOUGH * self.reach * len(size) / N))                  # short lists: up to four times as many as of mean length
-        near = torch.cat([d2.masked_fill_(size == 0, float("inf")).topk(n_near, largest=False).indices.to(torch.int32) for _, d2 in _squared_distances(center, center)])
+        n_patch, stretch2 = 0, None
+        if stretch is not None:
+            n_patch, stretch2, patch = len(stretch), stretch.float().square().contiguous(), patch.to(torch.int32)
+            of_list = torch.bincount(lists * n_patch + patch, minlength=len(size) * n_patch).view(-1, n_patch).argmax(1)                # the patch of most of its rows
+        near = []
+        for a, d2 in _squared_distances(center, center):
+            if stretch is not None:
+                d2 *= stretch2[of_list[a:a + len(d2)]][:, of_list]
+            near.append(d2.masked_fill_(size == 0, float("inf")).topk(n_near, largest=False).indices.to(torch.int32))
+        near = torch.cat(near)
         ticket = torch.randperm(N, generator=torch.Generator(device=dev).manual_seed(int(seed) + 41), device=dev)
         member = (lists * N + ticket).argsort()
-        table = (lists.to(torch.int32), start, near.contiguous(), member.to(torch.int32), ticket[member].to(torch.int32), ticket.to(torch.int32))
+        table = (lists.to(torch.int32), start, near.contiguous(), member.to(torch.int32), ticket[member].to(torch.int32), ticket.to(torch.int32), None if stretch is None else patch, stretch2)
         del member, ticket
         for l in range(1, self.levels + 1):
-            rows = 4.0 * k * 4.0 ** l
-            if not _launch_ex(_SRC, b"team_mates", (X, *table, self.to), (N, D, n_near, _FIRST_LISTS, _ENOUGH * rows, max(1, round(rows / s)), s, (l - 1) * s, self.levels * s),
+            rows = 4.0 * k * _STEP ** l
+            if not _launch_ex(_SRC, b"team_mates", (X, *table, self.to), (N, D, n_near, _FIRST_LISTS, _ENOUGH * rows, max(1, round(rows / s)), s, (l - 1) * s, self.levels * s, n_patch),
                               (N + 255) // 256, 256):
                 raise RuntimeError("CUDA kernel launch failed")
         del table
@@ -144,20 +162,19 @@ class FarLinks:
     @property
     def reach(self) -> float:
         """Rank up to which the longest links reach (an affinity shell if there are none)."""
-        return 4.0 * self.k * 4.0 ** self.levels
+        return 4.0 * self.k * _STEP ** self.levels
 
     def matching(self, count: float) -> list[float]:
         """Weights of the levels that reach as far as a kernel holding `count` rows: linear in log(count) between two levels."""
-        level = min(max(math.log(max(count, 1.0) / (4.0 * self.k), 4), 0.0), float(self.levels))
+        level = min(max(math.log(max(count, 1.0) / (4.0 * self.k), _STEP), 0.0), float(self.levels))
         return [max(0.0, 1.0 - abs(l - level)) for l in range(1, self.levels + 1)]
 
     def passed(self, count: float) -> list[tuple[float, float]]:
         """For every level, its weight as a scale of its own when the kernel holds `count` rows, and the width, in units of the kernel, of one
-        that holds as many rows as the level reaches. A level counts once the kernel is narrower than it reaches, in full from a factor 4 on;
-        those that count share a weight of 1."""
-        reach = [4.0 * self.k * 4.0**l for l in range(1, self.levels + 1)]
-        on = [min(max(math.log(r / count, 4), 0.0), 1.0) for r in reach]
-        return [(w / max(sum(on), 1.0), math.sqrt(r / count)) for w, r in zip(on, reach)]
+        that holds as many rows as the level reaches. A level counts once the kernel is narrower than it reaches, in full from one step on."""
+        reach = [4.0 * self.k * _STEP**l for l in range(1, self.levels + 1)]
+        full = _W_SCALE * math.log(_STEP, 4.0)
+        return [(full * min(max(math.log(r / count, _STEP), 0.0), 1.0), math.sqrt(r / count)) for r in reach]
 
     def attract(self, Y: torch.Tensor, weights: list[float], out: torch.Tensor, mass: torch.Tensor | None = None, widths: list[float] | None = None) -> None:
         """Gradient 4 / N sum_j w_ij (y_i - y_j) / (s^2 + |y_i - y_j|^2) into out, sum_j w_ij into mass; the weights of a level sum to 1 per row on

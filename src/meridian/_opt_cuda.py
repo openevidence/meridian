@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import ctypes
+import struct
+import threading
+
 import torch
 
 from ._cuda import _checked, _compiled
@@ -27,35 +30,41 @@ def _get_driver():
         return None
 
 
+class _Slots(threading.local):
+    """The arguments of a launch, 8 bytes each, and the table of their addresses, which the driver reads."""
+
+    def __init__(self):
+        self.room = (ctypes.c_uint64 * 64)()
+        first = ctypes.addressof(self.room)
+        self.table = (ctypes.c_void_p * 64)(*range(first, first + 8 * 64, 8))
+        self.address = ctypes.addressof(self.table)
+
+
+_SLOTS = _Slots()
+
+
 def _launch_ex(source, name, tensors, scalars, blocks, threads, *, fast_math=False):
-    """Launch CUDA kernel accepting int, float, or ctypes scalar arguments."""
+    """Launch CUDA kernel accepting int, float, or ctypes scalar arguments; for tensors on the CPU, its twin in `_kernels_cpu`."""
+    dev = next(t.device for t in tensors if t is not None)
+    if dev.type == "cpu":
+        from ._kernels_cpu import run
+        return run(name, tensors, scalars)
     driver = _get_driver()
     if driver is None:
         return False
-    dev = next(t.device for t in tensors if t is not None)
-    dev_idx = dev.index
-    if dev_idx is None:
-        dev_idx = torch.cuda.current_device()
-    kkey = (dev_idx, source, name, fast_math)
-    kernel = _KERNEL_CACHE.get(kkey)
+    current = torch.cuda.current_device()
+    index = current if dev.index is None else dev.index
+    if index != current:
+        with torch.cuda.device(index):
+            return _launch_ex(source, name, tensors, scalars, blocks, threads, fast_math=fast_math)
+    key = (index, source, name, fast_math)
+    kernel = _KERNEL_CACHE.get(key)
     if kernel is None:
-        with torch.cuda.device(dev):
-            _, kernel = _compiled(dev_idx, source, name, fast_math)
-        _KERNEL_CACHE[kkey] = kernel
-    args = [ctypes.c_void_p(0 if t is None else t.data_ptr()) for t in tensors]
-    for s in scalars:
-        if isinstance(s, ctypes._SimpleCData):
-            args.append(s)
-        elif isinstance(s, float):
-            args.append(ctypes.c_float(s))
-        else:
-            args.append(ctypes.c_int(s))
-    arr_t = ctypes.c_void_p * len(args)
-    ptrs = arr_t(*(ctypes.addressof(a) for a in args))
-    with torch.cuda.device(dev):
-        stream = torch.cuda.current_stream(dev).cuda_stream
-        _checked(driver.cuLaunchKernel(kernel, blocks, 1, 1, threads, 1, 1, 0,
-                                       stream, ctypes.addressof(ptrs), 0))
+        kernel = _KERNEL_CACHE[key] = _compiled(index, source, name, fast_math)[1]
+    plain = [getattr(s, "value", s) for s in scalars]
+    layout = "<" + "Q" * len(tensors) + "".join(["f4x" if isinstance(p, float) else "q" if p is not s else "i4x" for p, s in zip(plain, scalars)])
+    struct.pack_into(layout, _SLOTS.room, 0, *[0 if t is None else t.data_ptr() for t in tensors], *plain)
+    _checked(driver.cuLaunchKernel(kernel, blocks, 1, 1, threads, 1, 1, 0, torch.cuda.current_stream(index).cuda_stream, _SLOTS.address, 0))
     return True
 
 

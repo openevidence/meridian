@@ -275,10 +275,10 @@ def test_partial_fit_small_batch_no_cliff():
 
 
 def test_atlas_size_respected_and_frozen_partial_fit_continuous():
-    """Regression: MERIDIAN(atlas_size=...) is honored in fit/partial_fit and frozen partial_fit relaxes across atlas_size."""
+    """Regression: atlas_size is honored in landmark fits and in partial_fit, and frozen partial_fit relaxes across atlas_size."""
     rng = np.random.default_rng(123)
     X = rng.normal(size=(300, 12)).astype(np.float32)
-    m = MERIDIAN(atlas_size=100, n_epochs=40, device="cpu", seed=42).fit(X)
+    m = fit_meridian_megascale(MERIDIAN(atlas_size=100, n_epochs=40, device="cpu", seed=42), X, atlas_size=100)
     assert m._is_atlas is True and len(m._X_ref) == 100
 
     # Below vs above atlas_size must both relax the novel batch (no 9x/80x spread cliff)
@@ -286,12 +286,10 @@ def test_atlas_size_respected_and_frozen_partial_fit_continuous():
     X_nov = (rng.normal(size=(40, 12)) + 10.0).astype(np.float32)
     m_below = MERIDIAN(atlas_size=220, n_epochs=40, device="cpu", seed=42).fit(X_base)
     m_above = MERIDIAN(atlas_size=180, n_epochs=40, device="cpu", seed=42).fit(X_base)
-    m_below.partial_fit(X_nov, freeze_reference=True, n_update_epochs=25)
-    m_above.partial_fit(X_nov, freeze_reference=True, n_update_epochs=25)
+    m_below.partial_fit(X_nov, freeze_reference=True, n_update_epochs=25, atlas_size=220)
+    m_above.partial_fit(X_nov, freeze_reference=True, n_update_epochs=25, atlas_size=180)
     assert len(m_below._X_ref) == 200 and len(m_above._X_ref) == 180
-    sp_below = float(np.std(m_below.embedding_[160:]))
-    sp_above = float(np.std(m_above.embedding_[160:]))
-    assert 0.5 <= sp_above / max(sp_below, 1e-6) <= 2.0
+    assert np.array_equal(m_below.embedding_, m_above.embedding_)                        # the bound is on the reference that is kept, not on the map
 
 
 def test_cpu_multithreaded_transform_and_fit_no_sigabrt():

@@ -65,9 +65,9 @@ def test_v0180_far_links_s_bounds_guard():
 
     if not torch.cuda.is_available():
         pytest.skip("CUDA required for FarLinks")
-    # N=4096, k=65 -> levels=1, s=65 > 64 -> ValueError
-    X = torch.randn((4160, 8), device="cuda", dtype=torch.float32)
-    lists = torch.zeros(4160, device="cuda", dtype=torch.int64)
+    # N=2000, k=65 -> levels=1, s=65 > 64 -> ValueError
+    X = torch.randn((2000, 8), device="cuda", dtype=torch.float32)
+    lists = torch.zeros(2000, device="cuda", dtype=torch.int64)
     with pytest.raises(ValueError, match="s=64"):
         FarLinks(X, lists, k=65, seed=0)
 
@@ -146,9 +146,9 @@ def test_v0180_cost_based_far_rows_and_crowding_fallback():
     # 3. Direct MeshCrowdingFallback verification at G=4096 (>2e10 pairs) + _fit_large landmark fallback!
     from meridian._repulsion_cuda import CauchyRepulsion2D, MeshCrowdingFallback
     g_c = torch.Generator(device="cuda").manual_seed(0)
-    Y_crowd = torch.randn(120000, 2, device="cuda", generator=g_c)
-    Y_crowd[60000:] += 100000.0
-    R_c = CauchyRepulsion2D(120000, Y_crowd.device)
+    Y_crowd = torch.randn(240000, 2, device="cuda", generator=g_c)
+    Y_crowd[120000:] += 100000.0
+    R_c = CauchyRepulsion2D(240000, Y_crowd.device)
     with pytest.raises(MeshCrowdingFallback, match="extreme geometric crowding"):
         R_c(Y_crowd)
     m_fb = MERIDIAN(device="cuda", seed=0, atlas_size=400, n_epochs=60)
@@ -197,8 +197,7 @@ def test_v0180_cpu_frozen_partial_fit_issue20_exact_cauchy():
 
 
 def test_v0180_all_rows_to_capped_partial_fit_scale_parity():
-    """All-rows CUDA fit (N_old > cap) followed by capped joint partial_fit must align
-    to the cap-atom Cauchy equilibrium scale without KS blowup (fails on pre-fix 53b8f703)."""
+    """A joint partial_fit with a bound relaxes every row and keeps landmarks afterwards: the map has the scale of its rows and stays Gaussian."""
     from meridian import MERIDIAN
     if not torch.cuda.is_available():
         pytest.skip("CUDA required for all-rows -> capped partial_fit scale parity test")
@@ -216,5 +215,6 @@ def test_v0180_all_rows_to_capped_partial_fit_scale_parity():
     ecdf = (np.arange(1, len(Y) + 1) - 0.5) / len(Y)
     ks = float(np.max(np.abs(ecdf - (1.0 - np.exp(-0.5 * np.sort(m2))))))
     y1_std = float(np.std(Y))
-    assert y1_std < 0.25 * y0_std, f"All-rows scale failed to equilibrate: {y0_std:.2f} -> {y1_std:.2f}"
+    assert 1.2 < y1_std / y0_std < 1.7, f"Twice as many rows take twice the area: {y0_std:.2f} -> {y1_std:.2f}"
+    assert len(m._X_ref) == 4000
     assert ks < 0.055, f"Gaussian KS regressed under all-rows -> partial_fit: {ks:.4f}"

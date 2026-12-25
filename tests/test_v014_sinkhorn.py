@@ -7,6 +7,7 @@ import torch
 
 from meridian import MERIDIAN
 from meridian._atlas import fit_atlas_sinkhorn_dual
+from meridian.megascale import fit_meridian_megascale
 
 
 def test_fit_atlas_sinkhorn_dual_isolated_atoms_and_cpu_cuda_parity():
@@ -29,7 +30,7 @@ def test_atlas_sinkhorn_save_load_backward_compat_and_zero_ref_drift(tmp_path):
     rng = np.random.default_rng(13)
     X = np.vstack([rng.normal(0.0, 1.0, (120, 12)), rng.normal(5.0, 1.0, (120, 12))]).astype(np.float32)
     Q = rng.normal(2.5, 2.0, (30, 12)).astype(np.float32)
-    m = MERIDIAN(device="cpu", seed=0, atlas_size=120, n_ivf=8, n_macro=8, n_epochs=25).fit(X)
+    m = fit_meridian_megascale(MERIDIAN(device="cpu", seed=0, atlas_size=120, n_ivf=8, n_macro=8, n_epochs=25), X, atlas_size=120)
     assert getattr(m, "_sinkhorn_dual", None) is not None
     assert m._sinkhorn_dual.shape == (120,) and torch.isfinite(m._sinkhorn_dual).all()
 
@@ -85,7 +86,7 @@ def test_partial_fit_clears_stale_sinkhorn_dual_on_bounded_atlas(freeze_referenc
     X0 = np.vstack([c + rng.normal(0, 0.5, (60, 12)) for c in rng.normal(0, 5.0, (4, 12))]).astype(np.float32)
     X1 = np.vstack([c + rng.normal(0, 0.5, (20, 12)) for c in rng.normal(0, 5.0, (4, 12))]).astype(np.float32)
     Xq = rng.normal(0, 3.0, (40, 12)).astype(np.float32)
-    m = MERIDIAN(device="cpu", seed=0, atlas_size=120, n_epochs=20).fit(X0)
+    m = fit_meridian_megascale(MERIDIAN(device="cpu", seed=0, atlas_size=120, n_epochs=20), X0, atlas_size=120)
     assert m._sinkhorn_dual is not None and len(m._sinkhorn_dual) == 120
     old_dual = m._sinkhorn_dual.clone()
     m.partial_fit(X1, freeze_reference=freeze_reference, n_update_epochs=10)

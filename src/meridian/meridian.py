@@ -169,15 +169,52 @@ def _resolve_grid_size(grid_size: int | None, n: int, is_cuda: bool) -> int:
 def _all_rows_memory(N: int, D: int, k: int, n_patch: int, grid_size: int | None = None) -> int:
     """GPU memory, in bytes, that a fit over all rows takes at its peak (accounts for G=4096 refinement & explicit grid_size)."""
     from ._far_links import level_sizes
-    from ._repulsion_cuda import _MAX_MESH, finest_mesh
+    from ._repulsion_cuda import finest_mesh
     levels, s = level_sizes(N, k)
     near, far = 40 * k, 9 * levels * s                                                          # bytes per row: the closed neighbour graph, and the far links both ways
     building = 4 * D + max(75 * k, 55 * k + far, 4 * D + 48 * k + far, near + far + 1.06 * n_patch) + 100       # the data, and the open graph, or closing it, or a copy of the data, or the order targets
-    mapping = near + far + 1.1 * n_patch + 205                                                  # without the data
-    g_peak = max(finest_mesh(N), _MAX_MESH if N >= 500_000 else finest_mesh(N))
-    if grid_size is not None:
-        g_peak = max(g_peak, int(grid_size))
+    mapping = near + far + 1.1 * n_patch + 230                                                  # without the data
+    g_peak = finest_mesh(N) if grid_size is None else int(grid_size)
     return int(max(N * building + 1.05e9 + 60 * n_patch**2, N * mapping + 1.8e9 * (g_peak / 4096) ** 2 + 0.3e9))
+
+
+def free_memory(
+    *,
+    meminfo_path: str = "/proc/meminfo",
+    cgroup_v2_dir: str = "/sys/fs/cgroup",
+    cgroup_v1_dir: str = "/sys/fs/cgroup/memory",
+) -> float:
+    """Bytes of main memory that this process can still take; infinity where the system does not tell."""
+    def number(path, key=None, scale=1.0):
+        try:
+            with open(path) as f:
+                text = f.read()
+            if key is None:
+                return float(text.strip()) * scale
+            for line in text.splitlines():
+                parts = line.split()
+                if len(parts) >= 2 and parts[0].rstrip(":") == key:
+                    return float(parts[1]) * scale
+            return None
+        except (OSError, ValueError, IndexError):
+            return None
+    free = [number(meminfo_path, "MemAvailable", 1024.0)]
+    limit = number(f"{cgroup_v2_dir}/memory.max")
+    used = number(f"{cgroup_v2_dir}/memory.current")
+    if limit is not None and used is not None and math.isfinite(limit):
+        reclaim = number(f"{cgroup_v2_dir}/memory.stat", "inactive_file") or 0.0
+        free.append(max(0.0, limit - max(0.0, used - reclaim)))
+    else:
+        lim1 = number(f"{cgroup_v1_dir}/memory.limit_in_bytes")
+        use1 = number(f"{cgroup_v1_dir}/memory.usage_in_bytes")
+        if lim1 is not None and use1 is not None and lim1 < 1e18:
+            rec1 = (
+                number(f"{cgroup_v1_dir}/memory.stat", "total_inactive_file")
+                or number(f"{cgroup_v1_dir}/memory.stat", "inactive_file")
+                or 0.0
+            )
+            free.append(max(0.0, lim1 - max(0.0, use1 - rec1)))
+    return min([f for f in free if f is not None], default=math.inf)
 
 
 def _run_optimization(
@@ -907,69 +944,92 @@ class MERIDIAN:
         if sparse.issparse(X) or is_backed:
             if len(X.shape) != 2:
                 raise ValueError(f"Expected 2D sparse matrix (N, D), got shape {X.shape}")
-            _validate_real_dtype(X, "X")
-            if X.shape[1] == 0:
-                return self._fit_empty_latent(X.shape[0])
-            if X.shape[0] < 4:
-                raise ValueError(f"MERIDIAN requires at least 4 samples, got N={X.shape[0]}")
-            if X.shape[0] > self.atlas_size:
-                return self._fit_large(_materialize_backed(X) if is_backed else X)
-            return self._fit_reference(X, atlas=False)
+        else:
+            X = np.asarray(X)
+            if X.ndim != 2:
+                raise ValueError(f"Expected 2D array (N, D), got shape {X.shape}")
+        _validate_real_dtype(X, "X")
+        if X.shape[1] == 0:
+            return self._fit_empty_latent(X.shape[0])
+        if X.shape[0] < 4:
+            raise ValueError(f"MERIDIAN requires at least 4 samples, got N={X.shape[0]}")
+        return self._fit_rows(_materialize_backed(X) if is_backed and X.shape[0] > self.atlas_size else X)
 
-        X_arr = np.asarray(X)
-        if X_arr.ndim != 2:
-            raise ValueError(f"Expected 2D array (N, D), got shape {X_arr.shape}")
-        _validate_real_dtype(X_arr, "X")
-        if X_arr.shape[1] == 0:
-            return self._fit_empty_latent(X_arr.shape[0])
-        if X_arr.shape[0] < 4:
-            raise ValueError(f"MERIDIAN requires at least 4 samples, got N={X_arr.shape[0]}")
-        if X_arr.shape[0] > self.atlas_size:
-            return self._fit_large(X_arr)
-        return self._fit_reference(X_arr, atlas=False)
+    def _fit_rows(self, X) -> "MERIDIAN":
+        """Optimise every row under the law of `_allrows`, if it covers the options and the memory allows.
 
-    def _fit_large(self, X) -> "MERIDIAN":
-        """More than atlas_size rows: optimise all of them if the device can hold the graph, else atlas_size landmarks.
-
-        fit_route_ tells which it was, and why not all rows.
+        Otherwise the direct fit takes up to atlas_size rows, and of more rows atlas_size landmarks are fitted.
+        fit_route_ tells whether all rows were optimised, and why not under that law.
         """
-        from ._opt_cuda import _get_driver
         from .megascale import fit_meridian_megascale
 
-        dev = get_device(self.device_str)
-        N, D = int(X.shape[0]), int(X.shape[1])
-        if dev.type != "cuda" or _get_driver() is None:
-            reason = "no CUDA device with cuda-bindings"
-        elif self.n_components != 2 or self.compression != 0.0 or self.core or 4 * self.n_neighbors > 256:
-            reason = "only for 2-D maps with at most 64 neighbours, without compression and core"
-        else:
-            from ._repulsion_cuda import MeshCrowdingFallback
-            need = _all_rows_memory(N, D, self.n_neighbors, default_n_macro(N, self.n_macro), grid_size=self.grid_size)
-            raw_free = torch.cuda.mem_get_info(dev)[0]
-            free = raw_free + torch.cuda.memory_reserved(dev) - torch.cuda.memory_allocated(dev)
-            reason = f"all {N:,} rows need about {need / 2**30:.1f} GB of GPU memory, {free / 2**30:.1f} GB are free"
-            if need <= free:
-                if need > raw_free:
-                    torch.cuda.empty_cache()
-                try:
-                    self._fit_reference(X, atlas=False, all_rows=True)
-                    self.fit_route_ = {"rows": "all", "reason": None}
-                    return self
-                except (torch.cuda.OutOfMemoryError, MeshCrowdingFallback, RuntimeError) as exc:
-                    if isinstance(exc, MeshCrowdingFallback):
-                        reason = str(exc)
-                    elif isinstance(exc, torch.cuda.OutOfMemoryError) or any(
-                        tok in str(exc).lower() for tok in ("cufft_alloc_failed", "out of memory", "cuda_error_out_of_memory")
-                    ):
-                        reason = f"out of GPU memory with all {N:,} rows ({type(exc).__name__}), {free / 2**30:.1f} GB were free"
-                    else:
-                        raise
-                torch.cuda.empty_cache()
+        N = int(X.shape[0])
+        reason = self._optimize_every_row(X)
+        self.fit_route_ = {"rows": "all", "reason": reason}
+        if reason is None:
+            return self
+        if N <= self.atlas_size:
+            if "need about" in reason or "memory" in reason or "crowding" in reason:
+                warnings.warn(
+                    f"{reason[0].upper()}{reason[1:]}; falling back to the direct reference optimizer instead.",
+                    RuntimeWarning,
+                    stacklevel=3,
+                )
+            self._fit_reference(X, atlas=False)
+            return self
+        if "need about" in reason or "memory" in reason or "crowding" in reason:
             warnings.warn(f"{reason[0].upper()}{reason[1:]}; fitting {self.atlas_size:,} landmarks and projecting the other rows instead.",
                           RuntimeWarning, stacklevel=3)
         fit_meridian_megascale(self, X, atlas_size=self.atlas_size)
-        self.fit_route_ = {"rows": "landmarks", "reason": reason}
+        self.fit_route_["rows"] = "landmarks"
         return self
+
+    def _every_row_device(self) -> torch.device:
+        """The device for maps of every row. On a GPU they need cuda-bindings; without them the CPU is faster than PyTorch's own operations on the GPU."""
+        from ._opt_cuda import _get_driver
+
+        dev = get_device(self.device_str)
+        return torch.device("cpu") if dev.type == "cuda" and _get_driver() is None else dev
+
+    def _optimize_every_row(self, X, **options) -> str | None:
+        """Fit all rows of X, or return the reason why not."""
+        from ._repulsion_cuda import MeshCrowdingFallback
+
+        if self.n_components != 2 or getattr(self, "compression", 0.0) != 0.0 or self.core or 4 * self.n_neighbors > 256:
+            return "only for 2-D maps with at most 64 neighbours, without compression and core"
+        dev, N, D = self._every_row_device(), int(X.shape[0]), int(X.shape[1])
+        if dev != get_device(self.device_str):
+            warnings.warn('The GPU needs cuda-bindings (pip install "meridian-embed[cuda]"); fitting on the CPU instead.', RuntimeWarning, stacklevel=4)
+        need = _all_rows_memory(N, D, self.n_neighbors, default_n_macro(N, self.n_macro), grid_size=self.grid_size)
+        if dev.type == "cuda":
+            from ._allrows import kernel_sources
+            from ._cuda import compile_ahead
+            compile_ahead(torch.cuda.current_device() if dev.index is None else dev.index, kernel_sources())
+            raw_free = torch.cuda.mem_get_info(dev)[0]
+            free = raw_free + torch.cuda.memory_reserved(dev) - torch.cuda.memory_allocated(dev)
+        else:
+            from ._kernels_cpu import compile_ahead
+            compile_ahead(free_memory())
+            raw_free = free = free_memory()
+        if need > free:
+            return f"all {N:,} rows need about {need / 2**30:.1f} GB of {'GPU ' if dev.type == 'cuda' else ''}memory, {free / 2**30:.1f} GB are free"
+        if need > raw_free:
+            torch.cuda.empty_cache()
+        try:
+            self._fit_reference(X, atlas=False, all_rows=True, **options)
+            return None
+        except (torch.cuda.OutOfMemoryError, MeshCrowdingFallback, RuntimeError) as exc:
+            if isinstance(exc, MeshCrowdingFallback):
+                reason = str(exc)
+            elif isinstance(exc, torch.cuda.OutOfMemoryError) or any(
+                tok in str(exc).lower() for tok in ("cufft_alloc_failed", "out of memory", "cuda_error_out_of_memory")
+            ):
+                reason = f"out of {'GPU ' if dev.type == 'cuda' else ''}memory with all {N:,} rows ({type(exc).__name__}), {free / 2**30:.1f} GB were free"
+            else:
+                raise
+        if dev.type == "cuda":
+            torch.cuda.empty_cache()
+        return reason
 
     def _fit_empty_latent(self, n_samples: int) -> "MERIDIAN":
         warnings.warn(
@@ -1001,14 +1061,17 @@ class MERIDIAN:
         x_mean_override=None,
         x_scale_override: float | None = None,
         all_rows: bool = False,
+        start: np.ndarray | None = None,
+        n_epochs: int | None = None,
     ):
+        """start: with all_rows, the map to start from; X_arr then holds rows as transform() prepares them, and n_epochs is the length of the whole run."""
         from scipy import sparse
 
         self._is_atlas = atlas
         self.has_latent_structure_ = True
         out_dim = int(getattr(self, "n_components", 2))
         metric = getattr(self, "metric", "euclidean")
-        dev = get_device(self.device_str)
+        dev = self._every_row_device() if all_rows else get_device(self.device_str)
         knn_valid = None
         is_cuda = dev.type == "cuda"
         mass_pt_t: torch.Tensor | None = None
@@ -1067,7 +1130,9 @@ class MERIDIAN:
                 _validate_real_dtype(X_src, "X")
                 N, D = int(X_src.shape[0]), int(X_src.shape[1])
 
-            if is_cuda and not is_sp and not is_backed_x:
+            if start is not None:
+                X_t = torch.as_tensor(X_src, device=dev, dtype=torch.float32).clone()
+            elif is_cuda and not is_sp and not is_backed_x:
                 # Chunked on-GPU float64 centering -> 65x faster than CPU NumPy AND <=128 MB transient VRAM!
                 step_n = max(512, (1 << 24) // max(D, 1))
                 X_t = torch.empty((N, D), device=dev, dtype=torch.float32)
@@ -1147,27 +1212,6 @@ class MERIDIAN:
                 from ._graph_cuda import distinct_rows
                 first, copy_of = distinct_rows(X_t)                                      # copies of a row are fitted once and share its place
                 if copy_of is not None:
-                    if len(first) <= self.atlas_size:
-                        del X_t
-                        self._fit_reference(X_src[first.cpu().numpy()], atlas=False)
-                        copy_of = copy_of.cpu().numpy()
-                        self.embedding_ = self.embedding_[copy_of]
-                        first_np = first.cpu().numpy()
-                        w_ht = np.bincount(copy_of, minlength=len(first_np)).astype(np.float64)
-                        if (w_ht <= 0.0).any():
-                            X_keep = self._X_ref.detach().cpu().numpy()
-                            visited = np.zeros(len(first_np), dtype=bool)
-                            for idx_i in range(len(first_np)):
-                                if visited[idx_i]:
-                                    continue
-                                eq = np.all(X_keep == X_keep[idx_i], axis=1)
-                                pos = np.where(eq)[0]
-                                visited[pos] = True
-                                if len(pos) > 1 and float(w_ht[pos].sum()) > 0.0:
-                                    w_ht[pos] = float(w_ht[pos].sum()) / float(len(pos))
-                            w_ht = np.maximum(w_ht, 1e-12)
-                        self._ref_ht_weights = w_ht       # rows that each distinct one stands for
-                        return self
                     X_t, N = X_t[first], len(first)
             k_eff = min(self.n_neighbors, max(1, N - 1))
             k_shell = min(4 * k_eff, max(1, N - 1))
@@ -1218,11 +1262,9 @@ class MERIDIAN:
             if mass_pt_t is not None:
                 mass_pt_t = mass_pt_t * (float(N) / mass_pt_t.sum().clamp_min(1e-12))
             if all_rows:
-                from ._far_links import FarLinks
                 graph = SharedNeighborGraph(knn_idx, knn_dists, k_eff)
                 del knn_dists
                 graph.symmetrise()
-                links = FarLinks(X_t, row_list, k_eff, seed=self.seed)
             else:
                 edge_src, edge_dst, edge_w, sigma = calibrate_hybrid_affinities(
                     knn_idx, knn_dists, k_local=k_eff, mass_pt=mass_pt_t,
@@ -1248,7 +1290,7 @@ class MERIDIAN:
             alpha_pt = None
             if self.use_geodesic and out_dim == 2:
                 # The smallest fragment of a patch that counts is 4 rows; of more than 200,000 rows, the same share.
-                fragments = dict(min_fragment=max(4, k_eff, math.ceil(N / 50_000)), on_device=True) if all_rows else {}
+                fragments = dict(min_fragment=max(4, math.ceil(N / 50_000)), on_device=True) if all_rows else {}
                 D_macro, alpha_geo, geo_diag = compute_developable_macro_metric(
                     macro_centroids, macro_assign, knn_idx_loc, lm_mass, X=X_t, mass_pt=mass_pt_t, **fragments,
                 )
@@ -1275,7 +1317,12 @@ class MERIDIAN:
                 alpha_geo = 0.0
                 geo_diag = {"alpha_geo": 0.0, "components": []}
             if all_rows:
-                knn_idx_loc = None
+                from ._far_links import FarLinks
+                knn_idx_loc = stretch = None
+                if alpha_geo > 0.0:
+                    straight = torch.cdist(macro_centroids.double(), macro_centroids.double()).fill_diagonal_(1.0).clamp_min(1e-30)
+                    stretch = torch.nan_to_num(D_macro.double() / straight, posinf=1e6).clamp_(1.0, 1e6).fill_diagonal_(1.0)
+                links = FarLinks(X_t, row_list, k_eff, seed=self.seed, patch=macro_assign, stretch=stretch)
 
         self.alpha_geo_ = float(alpha_geo)
         self.geodesic_diag_ = geo_diag
@@ -1362,16 +1409,19 @@ class MERIDIAN:
                 n_steps=160, target_radius=R0_init,
             )
 
-        if all_rows:
+        if all_rows and start is None:
             from ._allrows import stress_layout
             Z0 = stress_layout(D_scaffold, lm_mass, Z0)
         with torch.no_grad():
-            Y = (B_vals.unsqueeze(2) * Z0[lm_idx]).sum(dim=1)
-            Y = Y - Y.mean(dim=0, keepdim=True)
-            y_std = Y.std().clamp_min(1e-6)
-            Y = Y * (R0_init / y_std)
-            gen_cpu = torch.Generator(device="cpu").manual_seed(self.seed + 17)
-            Y = Y + torch.randn((N, out_dim), generator=gen_cpu, dtype=torch.float32).to(dev) * (0.01 * R0_init)
+            if start is not None:
+                Y = torch.as_tensor(start, device=dev, dtype=torch.float32)[row_of if first is None else first[row_of]]
+            else:
+                Y = (B_vals.unsqueeze(2) * Z0[lm_idx]).sum(dim=1)
+                Y = Y - Y.mean(dim=0, keepdim=True)
+                y_std = Y.std().clamp_min(1e-6)
+                Y = Y * (R0_init / y_std)
+                gen_cpu = torch.Generator(device="cpu").manual_seed(self.seed + 17)
+                Y = Y + torch.randn((N, out_dim), generator=gen_cpu, dtype=torch.float32).to(dev) * (0.01 * R0_init)
 
             # 5. Prepare unified Gauss-developable point-to-landmark & patch-centroid targets
             use_global = float(self.gamma_macro) > 0.0 and N >= 8
@@ -1396,44 +1446,9 @@ class MERIDIAN:
                 D_macro_fit = D_macro
                 med_d_macro_fit = med_d_macro
                 if all_rows:
-                    from ._repulsion_cuda import _MAX_MESH, finest_mesh
                     from ._targets_cuda import PatchTargets
-                    # Exact post-partition target-table + mesh VRAM check before allocation
-                    target_bytes = 0
-                    row0 = lm_idx[:, 0].long()
-                    pad_n = ((N + 255) // 256) * 256
-                    for _lv in levels:
-                        _cl = _lv["cl"]
-                        if _cl is None:
-                            target_bytes += pad_n * int(M_macro)
-                            continue
-                        _on = _cl >= 0
-                        if bool(_on.any()):
-                            _sz = torch.bincount(_cl[_on].long(), minlength=int(_lv["n_comp"]))
-                            _rc = _cl[row0]
-                            _pr = torch.where(_rc >= 0, _sz[_rc.clamp_min(0).long()], 0)
-                            if pad_n > N:
-                                _pr = torch.nn.functional.pad(_pr, (0, pad_n - N))
-                            target_bytes += int(_pr.view(-1, 256).amax(1).long().sum().item()) * 256
-                    g_peak = max(finest_mesh(N), _MAX_MESH if N >= 500_000 else finest_mesh(N))
-                    if self.grid_size is not None:
-                        g_peak = max(g_peak, int(self.grid_size))
-                    # Note X_t is freed right after PatchTargets finishes; mesh + optimizer buffers allocate after X_t is freed
-                    x_bytes = int(X_t.numel() * X_t.element_size()) if X_t is not None else 0
-                    mesh_bytes = int(1.8e9 * (g_peak / 4096) ** 2 + 0.3e9)
-                    opt_extra = max(target_bytes + int(0.25e9), target_bytes + mesh_bytes + 120 * N - x_bytes)
-                    raw_free_now = torch.cuda.mem_get_info(dev)[0]
-                    free_now = raw_free_now + torch.cuda.memory_reserved(dev) - torch.cuda.memory_allocated(dev)
-                    if opt_extra > free_now:
-                        torch.cuda.empty_cache()
-                        raw_free_now = torch.cuda.mem_get_info(dev)[0]
-                        free_now = raw_free_now + torch.cuda.memory_reserved(dev) - torch.cuda.memory_allocated(dev)
-                    if opt_extra > free_now:
-                        raise torch.cuda.OutOfMemoryError(
-                            f"post-partition targets ({target_bytes / 2**30:.2f} GiB) + mesh need {opt_extra / 2**30:.2f} GiB, only {free_now / 2**30:.2f} GiB free"
-                        )
-                    if opt_extra > raw_free_now:
-                        torch.cuda.empty_cache()
+                    if is_cuda:
+                        self._check_target_memory(levels, lm_idx, M_macro, N, X_t)
                     pop_state = PatchTargets(
                         X_t, lm_idx, B_vals, M_macro, float(w_2d), levels,
                         D_init=(D_init if alpha_pt is not None else None), alpha_pt=alpha_pt,
@@ -1553,13 +1568,12 @@ class MERIDIAN:
             ramp_steps = min(50.0, max(5.0, 0.15 * max(1, n_total - n_early)))
             if all_rows:
                 from ._allrows import optimize_all_rows
-                self._ref_rows = (row_of if first is None else first[row_of]).to(torch.int32).cpu()
                 aside = [t if t is None else t.cpu() for t in (X_t, row_of, copy_of)]    # not needed on the device until the map is done
                 del knn_idx, X_t, row_of, row_list, first, copy_of, macro_assign
                 Y = optimize_all_rows(
                     Y, graph, links, typical=typical, between=between, lm_idx=lm_idx, B_vals=B_vals, lm_mass=lm_mass, targets=pop_state,
                     patch_terms=(W_p, Bp_mat, inv_m_norm) if has_patch else None,
-                    gamma=float(self.gamma_macro), n_epochs=n_total, k=k_eff, seed=int(self.seed), grid_size=self.grid_size,
+                    gamma=float(self.gamma_macro), n_epochs=n_total, seed=int(self.seed), grid_size=self.grid_size, warm=start is not None, length=n_epochs,
                 )
                 del graph, links, pop_state
                 X_t, row_of, copy_of = (t if t is None else t.to(dev) for t in aside)
@@ -1598,13 +1612,13 @@ class MERIDIAN:
         self._every_row = all_rows
         self._list_links = None
         if all_rows:
-            # Every different row is the reference of transform(), in the order of the inverted lists: row r of it is row _ref_rows[r] of the data
-            embedding = torch.empty_like(Y)
-            embedding[row_of] = Y
-            if copy_of is not None:
-                embedding = embedding[copy_of]
-                self._ref_ht_weights = torch.bincount(copy_of)[row_of].double().cpu().numpy()
-            self.embedding_ = embedding.cpu().numpy()
+            # Every different row is the reference of transform(), in the order of the inverted lists: row i of the data is its row _row_ref[i]
+            at = torch.empty_like(row_of)
+            at[row_of] = torch.arange(N, device=dev)
+            at = at if copy_of is None else at[copy_of]
+            self._row_ref = at.to(torch.int32).cpu()
+            self._ref_ht_weights = torch.bincount(at, minlength=N).double().cpu().numpy()                 # rows of the data that it stands for
+            self.embedding_ = Y[at].cpu().numpy()
             self._X_ref, self._Y_ref = aside[0], Y.cpu()
             self._ivf_centroids, self._ivf_assign = ivf_centroids, ivf_assign
             self.__dict__["_shift_ref_cache"] = None
@@ -1628,21 +1642,73 @@ class MERIDIAN:
         self._dev_cache = None
         return self
 
+    def _check_target_memory(self, levels, lm_idx, M_macro: int, N: int, X_t) -> None:
+        """Raise OutOfMemoryError now if the order targets and the mesh of a fit over all rows will not fit on the device."""
+        from ._repulsion_cuda import finest_mesh
+        dev = lm_idx.device
+        # Exact post-partition target-table + mesh VRAM check before allocation
+        target_bytes = 0
+        row0 = lm_idx[:, 0].long()
+        pad_n = ((N + 255) // 256) * 256
+        for _lv in levels:
+            _cl = _lv["cl"]
+            if _cl is None:
+                target_bytes += pad_n * int(M_macro)
+                continue
+            _on = _cl >= 0
+            if bool(_on.any()):
+                _sz = torch.bincount(_cl[_on].long(), minlength=int(_lv["n_comp"]))
+                _rc = _cl[row0]
+                _pr = torch.where(_rc >= 0, _sz[_rc.clamp_min(0).long()], 0)
+                if pad_n > N:
+                    _pr = torch.nn.functional.pad(_pr, (0, pad_n - N))
+                target_bytes += int(_pr.view(-1, 256).amax(1).long().sum().item()) * 256
+        g_peak = finest_mesh(N) if self.grid_size is None else int(self.grid_size)
+        # Note X_t is freed right after PatchTargets finishes; mesh + optimizer buffers allocate after X_t is freed
+        x_bytes = int(X_t.numel() * X_t.element_size()) if X_t is not None else 0
+        mesh_bytes = int(1.8e9 * (g_peak / 4096) ** 2 + 0.3e9)
+        opt_extra = max(target_bytes + int(0.25e9), target_bytes + mesh_bytes + 120 * N - x_bytes)
+        raw_free_now = torch.cuda.mem_get_info(dev)[0]
+        free_now = raw_free_now + torch.cuda.memory_reserved(dev) - torch.cuda.memory_allocated(dev)
+        if opt_extra > free_now:
+            torch.cuda.empty_cache()
+            raw_free_now = torch.cuda.mem_get_info(dev)[0]
+            free_now = raw_free_now + torch.cuda.memory_reserved(dev) - torch.cuda.memory_allocated(dev)
+        if opt_extra > free_now:
+            raise torch.cuda.OutOfMemoryError(
+                f"post-partition targets ({target_bytes / 2**30:.2f} GiB) + mesh need {opt_extra / 2**30:.2f} GiB, only {free_now / 2**30:.2f} GiB free"
+            )
+        if opt_extra > raw_free_now:
+            torch.cuda.empty_cache()
+
+    @property
+    def _ref_rows(self) -> torch.Tensor:
+        """For every row of a reference that holds every row, the first row of the data that is equal to it."""
+        rows = torch.arange(len(self._row_ref))
+        return torch.full((len(self._X_ref),), len(rows)).scatter_reduce_(0, self._row_ref.long(), rows, "amin")
+
     @torch.no_grad()
-    def _keep_landmarks(self, atlas_size: int) -> "MERIDIAN":
-        """Reduce a reference of every row to atlas_size landmarks, which a joint partial_fit() can relax together with new rows.
+    def _keep_landmarks(self, atlas_size: int, n_new: int = 0) -> "MERIDIAN":
+        """Reduce a reference of every row to atlas_size landmarks.
 
         Rows are drawn without replacement with weight 1 / sqrt(rows in their inverted list), as on the landmark
-        route; the inverse inclusion probabilities weight the Sinkhorn marginals.
+        route; the inverse inclusion probabilities weight the Sinkhorn marginals. The last n_new rows of the data came
+        as a batch: they and the older rows share the landmarks in proportion to the roots of their numbers, so that a
+        few cells of a new kind are not lost among many old ones.
         """
         from ._atlas import fit_atlas_sinkhorn_dual, fit_atlas_sinkhorn_gamma, fit_routes
 
         dev = get_device(self.device_str)
         N, lists = len(self._X_ref), self._ivf_assign.to(dev).long()
+        new = (self._ref_rows >= len(self.embedding_) - n_new).to(dev)
+        lists = 2 * lists + new                                                                      # the rows of a batch in a list of their own
         in_list = torch.bincount(lists)
         gen = torch.Generator(device=dev).manual_seed(self.seed + 29)
         clock = torch.empty(N, device=dev, dtype=torch.float64).exponential_(generator=gen) * in_list[lists].double().sqrt()
-        pick = clock.topk(min(max(int(atlas_size), 4), N), largest=False).indices
+        size, among_new = min(max(int(atlas_size), 4), N), int(new.sum())
+        share = math.sqrt(among_new) / (math.sqrt(among_new) + math.sqrt(N - among_new))
+        take = min(max(round(size * share), size - (N - among_new)), among_new)
+        pick = torch.cat([clock.masked_fill(new, math.inf).topk(size - take, largest=False).indices, clock.masked_fill(~new, math.inf).topk(take, largest=False).indices])
         k = self._k_eff = min(self._k_eff, max(1, len(pick) - 1))
         kept = torch.bincount(lists[pick], minlength=len(in_list))
         weight = (in_list / kept.clamp_min(1))[lists[pick]]
@@ -1667,7 +1733,7 @@ class MERIDIAN:
         self._macro_assign_ref = self._macro_assign_ref[chosen]
         self._ivf_centroids, self._ivf_assign = centers.cpu(), cell.cpu()
         self._X_ref, self._Y_ref = x.cpu(), y.cpu()
-        self._every_row, self._is_atlas, self._n_ref = False, True, len(pick)
+        self._every_row, self._is_atlas, self._n_ref, self._row_ref = False, True, len(pick), None
         stands_for = weight.double().cpu().numpy() * np.asarray(self._ref_ht_weights)[chosen.numpy()]
         self._ref_ht_weights = stands_for * (len(self.embedding_) / stands_for.sum())                 # rows of the data that each landmark stands for
         self._dev_cache = None
@@ -1693,7 +1759,7 @@ class MERIDIAN:
 
     def _query_device(self, n_queries: int = 0) -> torch.device:
         """The device of transform(): the CPU if the GPU has no room for the reference, which may be every fitted row."""
-        dev = get_device(self.device_str)
+        dev = self._every_row_device() if getattr(self, "_every_row", False) else get_device(self.device_str)
         if dev.type != "cuda" or not getattr(self, "_every_row", False):
             return dev
         N, D = self._X_ref.shape
@@ -1724,8 +1790,7 @@ class MERIDIAN:
         sr = self._shift_ref.to(dev) if is_pre else self.__dict__.get("_shift_ref_cache")
         if sr is not None and sr.device != dev:
             sr = sr.to(dev)
-        every_cuda = getattr(self, "_every_row", False) and dev.type == "cuda"
-        if every_cuda:
+        if getattr(self, "_every_row", False) and dev.type == "cuda":
             from ._list_search import transfer_reference
             reference = transfer_reference(self._X_ref, dev)
         else:
@@ -1749,7 +1814,7 @@ class MERIDIAN:
         }
         if not getattr(self, "_is_atlas", False):
             st["r2_ref"] = map_radius2(st["Y_ref"], int(getattr(self, "_k_eff", min(self.n_neighbors, len(st["Y_ref"])))))
-        if every_cuda:
+        if getattr(self, "_every_row", False):
             from ._graph_cuda import ListSearch
             st["row_search"] = ListSearch(st["X_ref"], st["ivf_a"], st["ivf_c"], self._n_probe_eff)
         self._dev_cache = st
@@ -1860,7 +1925,7 @@ class MERIDIAN:
             q_chunk = min(M, max(64, min(at_once, (1 << 25) // max(D, 1))))
 
             def query_block(rows):
-                if "row_search" in st and metric == "euclidean" and not (is_sp or is_backed):
+                if "row_search" in st and run_dev.type == "cuda" and metric == "euclidean" and not (is_sp or is_backed):
                     from ._list_search import transfer_euclidean
                     return transfer_euclidean(rows, x_mean, x_scale, run_dev)
                 prepare = preprocess_transform if q_chunk >= M else normalize_rows_float32
@@ -1938,6 +2003,9 @@ class MERIDIAN:
         unchanged (zero reference drift) while the living search index and novelty calibration
         absorb the new batch. With ``freeze_reference=False``, old and new points undergo
         warm-started Phase-B relaxation preserving global orientation.
+
+        A model that keeps every row as its reference keeps the new ones, too. With ``atlas_size``, it keeps no more than
+        that many landmarks after the update.
         """
         if not getattr(self, "has_latent_structure_", True):
             from scipy import sparse as _sp
@@ -1954,7 +2022,7 @@ class MERIDIAN:
             X_new,
             freeze_reference=freeze_reference,
             n_update_epochs=n_update_epochs,
-            atlas_size=self.atlas_size if atlas_size is None else int(atlas_size),
+            atlas_size=None if atlas_size is None else int(atlas_size),
         )
 
     def transform(self, X_new) -> np.ndarray:
@@ -1965,15 +2033,40 @@ class MERIDIAN:
         with open(path, "wb") as f:
             pickle.dump(state, f)
 
+    @staticmethod
+    def _migrate_state(raw: dict) -> dict:
+        # Backward compatibility for pre-v0.8 pickles storing "_shift_ref" directly in __dict__
+        if "_shift_ref" in raw:
+            raw["_shift_ref_cache"] = raw.pop("_shift_ref")
+        # Backward compatibility for v0.19/v0.20 every-row pickles storing "_ref_rows" instead of "_row_ref"
+        if raw.get("_every_row") and "_row_ref" not in raw and "_ref_rows" in raw:
+            first = torch.as_tensor(raw.pop("_ref_rows"), dtype=torch.int64)
+            emb = np.asarray(raw["embedding_"], dtype=np.float32)
+            at = torch.full((len(emb),), -1, dtype=torch.int64)
+            at[first] = torch.arange(len(first), dtype=torch.int64)
+            missing = (at < 0).nonzero().flatten().tolist()
+            if missing:
+                y_ref = np.asarray(raw["_Y_ref"], dtype=np.float32)
+                place = {np.ascontiguousarray(y_ref[r]).tobytes(): r for r in range(len(y_ref))}
+                for i in missing:
+                    key = np.ascontiguousarray(emb[i]).tobytes()
+                    if key in place:
+                        at[i] = place[key]
+                    else:
+                        at[i] = int(np.argmin(np.sum((y_ref - emb[i]) ** 2, axis=1)))
+            raw["_row_ref"] = at.to(torch.int32)
+        return raw
+
+    def __setstate__(self, state: dict) -> None:
+        self.__dict__.update(self._migrate_state(dict(state)))
+        self._dev_cache = None
+
     @classmethod
     def load(cls, path: str) -> "MERIDIAN":
         obj = cls.__new__(cls)
         with open(path, "rb") as f:
             raw = pickle.load(f)
-        # Backward compatibility for pre-v0.8 pickles storing "_shift_ref" directly in __dict__
-        if "_shift_ref" in raw:
-            raw["_shift_ref_cache"] = raw.pop("_shift_ref")
-        obj.__dict__.update(raw)
+        obj.__dict__.update(cls._migrate_state(dict(raw)))
         obj._dev_cache = None
         return obj
 

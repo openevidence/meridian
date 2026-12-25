@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "meridian-embed"
-version = "0.20.0"
+version = "0.21.0"
 description = "MERIDIAN: Multi-Scale Particle-Mesh Manifold Embedding — a fast, globally faithful, zero-drift online successor to UMAP."
 readme = "README.md"
 license = "MIT"

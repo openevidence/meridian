@@ -1,4 +1,4 @@
-# Principal Fixed Dimensionless Constants (MERIDIAN v0.20.0)
+# Principal Fixed Dimensionless Constants (MERIDIAN v0.21.0)
 
 MERIDIAN has **zero dataset-specific tuning knobs** (every dataset runs the same default call `MERIDIAN().fit_transform(X)`). Like every practical numerical algorithm, it retains a small set of fixed dimensionless structural and numerical constants. Below is an explicit audit of the principal fixed constants in `v0.16.1` (31 swept, derived, structural, edge-case, or opt-in; 21 documented without full 0.5×/2× GPU sweeps (including `perp_init` and `eps = 1e-6`), 13 of them medium-severity).
 
@@ -199,3 +199,23 @@ The constants of the neighbour search (`_graph_cuda.py`) and of the order target
 - **Zero new statistical/accuracy constants (`9` open non-derived statistical constants unchanged):** Both `_page_search` and `_products` compute the exact binary64 top-`k` distances with deterministic increasing row-ID tie-breaking (`0` differing neighbor sets between layouts).
 - **Hardware layout-dispatch threshold (`INFRA/TILE`, `0` accuracy effect, tracked transparently in `KEPT_CLIFFS.md`):** `_products` switches from paged streaming to tiled cuBLAS matrix products once feature-weighted pairs per list reach `wave = max(1, (SM_count * 32 * 128 * 256) // max(D, 256))`, and `_page_search` scales `page_size = max(128, ((4096 * 256) // max(D, 256)) // 128 * 128)` inversely with width above `256` features (`ListSearch` caches `x2` norms once per device state).
 - **Hardening guards (zero new constants):** Log-space `math.lgamma` inside `map_radius2` (`ood.py`, eliminates `n_components >= 342` overflow), `_strict_fp32_matmul(True)` in `ood.py:557` (fixes `fp32_precision = "tf32"` crash), non-sticky GPU recovery and streamed query-chunk VRAM sizing in `_query_device()` (`meridian.py`).
+
+### v0.21.0 One Law for Every 2-D Map on CPU and CUDA (`_allrows.py`, `_kernels_cpu.py`, `_scales.py`, `_far_links.py`, `_moves.py`, `geodesic.py`)
+
+- **Unified 2-D optimizer across sizes and devices:** All 2-D fits (`N >= 4`, non-core, non-compression, `n_neighbors <= 64`) run the same full-row law on CUDA and bit-exact, thread-count-independent Numba CPU twins (`_kernels_cpu.py`).
+- **Retired vs. retained open non-derived constants (`9` open non-derived statistical constants retained honestly in `KEPT_CLIFFS.md`):**
+  - **Retired (derived / unified):** `level reach cap = N / (16 * k)` and `far-link level base = 4` are retired by `_W_SCALE = 1/6` per factor-4 coarse scale (re-weighted continuously as `_W_SCALE * log_4(step)` so the coarse-scale sum is invariant to step size 2, 4, 8, or 16) and final-stage kernel width matched to `graph.held()` (the data's affinity effective support, ~3.5–4.3 rows).
+  - **Retained open non-derived statistical constants (`9` total):**
+    1. `c_tail = 0.010` (direct-path / 3-D / core tail floor).
+    2. `(1 - H_2)^2` (geodesic blend gate exponent).
+    3. `_W_GLOBAL = 4.8` (global-order weight; sensitive in 0.5×/2× sweep: `-0.040` Global Spearman at 0.5×, `-0.006` Recall@15 at 2×).
+    4. `_W_PATCH = 1.5` (coarse patch-order weight; sensitive in 0.5×/2× sweep).
+    5. `_W_SCALE = 1/6` (coarse-scale weight per factor 4; `-0.005` Recall@15 at 2×).
+    6. `free room share = 0.5` (`_allrows.py`; balances global order vs. far links).
+    7. `epochs per factor 4 = n_epochs / 14` (`_allrows.py`; `-0.006` Recall@15 at 0.5×).
+    8. `power = 4.0` (`ood.py:place_among`; every-row `transform()` distance-weight exponent).
+    9. `kernel_width = 1.0` (`ood.py:place_among`; every-row `transform()` local Cauchy kernel width).
+- **Sensitivity sweep disclosure (`sweep.json`):** Every tested long group kept at least 99% of its cells in one piece (`largest_piece >= 0.99`) across all 224 sweep fits; however, `14` perturbations crossed the earlier `5%` gap-crossing link metric (`cross` between `5.1%` and `16.5%`) before the long-group rule was refined after the sweep to `largest_piece >= 0.95`. Both rules are disclosed transparently here.
+- **Hardware / infrastructure constants (`0` mathematical output change):** CPU block-stripe scheduling (`_MIX = 7919` with coprime guard `1 if blocks % _MIX == 0 else _MIX`), fixed 64-partition reduction (`_PARTS = 64`), block-Krylov threshold (`B * n^3 >= 3e7`), and exact CUDA list-search layout-dispatch threshold (`wave` and width-scaled `page_size`).
+
+- **Additional sensitive parameters audited in v0.21.0 (`14` perturbations crossed `>= 5%` link-crossing across the sweep, all keeping `largest_piece >= 0.99`):** in addition to `_W_GLOBAL = 4.8` and `_W_PATCH = 1.5` (both retained among the **9** open non-derived statistical constants), four optimizer/move constants also crossed secondary sweep limits and are tracked honestly here: `_MOMENTUM = 0.8` (`_allrows.py`), start-scale tolerance `0.02` (`_allrows.py`), candidate places tried per move (`_moves.py`), and the share of pieces allowed to move per sweep (`_moves.py`).

@@ -5,6 +5,7 @@ import torch
 
 from meridian import MERIDIAN
 from meridian._atlas import fit_atlas_sinkhorn_gamma
+from meridian.megascale import fit_meridian_megascale
 from meridian.ood import fit_ood_state, place_queries_with_diagnostics
 
 
@@ -82,7 +83,7 @@ def test_coord_eq_fixes_float32_cancellation_on_euclidean_and_cosine():
 def test_sinkhorn_gamma_save_load_roundtrip_legacy_fallback_and_partial_fit(tmp_path):
     rng = np.random.default_rng(13)
     X = rng.normal(0.0, 1.0, (1200, 16)).astype(np.float32)
-    m = MERIDIAN(device="cpu", seed=0, atlas_size=400, n_epochs=40).fit(X)
+    m = fit_meridian_megascale(MERIDIAN(device="cpu", seed=0, atlas_size=400, n_epochs=40), X, atlas_size=400)
     assert getattr(m, "_sinkhorn_dual", None) is not None
     g_fit = float(getattr(m, "_sinkhorn_gamma", -1.0))
     assert 0.0 < g_fit < 1.0
@@ -202,7 +203,7 @@ def test_transform_duplicate_ref_row_permutation_symmetry(metric, shift):
         base = rng.standard_normal(32).astype(np.float32) + shift
         X_bg = rng.standard_normal((50, 32)).astype(np.float32) + shift
         X = np.vstack([base, base, X_bg]).astype(np.float32)
-        m = MERIDIAN(device="cpu", n_neighbors=10, metric=metric, n_epochs=20, seed=0).fit(X)
+        m = MERIDIAN(device="cpu", n_neighbors=10, metric=metric, n_epochs=20, seed=0)._fit_reference(X, atlas=False)           # its reference may hold equal rows
         Y_a = m._Y_ref.clone()
         Y_a[0] = torch.tensor([10.0, 0.0], dtype=Y_a.dtype)
         Y_a[1] = torch.tensor([-10.0, 0.0], dtype=Y_a.dtype)
@@ -336,8 +337,7 @@ def test_transform_sparse_zero_col0_duplicates_direct_and_atlas(metric, use_atla
     if use_atlas:
         kwargs["atlas_size"] = 48
     m = MERIDIAN(**kwargs)
-    if use_atlas:                                                                       # a landmark model, which a fit over every row is not
-        from meridian.megascale import fit_meridian_megascale
+    if use_atlas:                                                                       # these models may hold equal rows, which a fit over every row joins
         fit_meridian_megascale(m, X, atlas_size=48)
         assert getattr(m, "_is_atlas", False) is True
         from meridian._metrics import normalize_rows_float32
@@ -349,7 +349,7 @@ def test_transform_sparse_zero_col0_duplicates_direct_and_atlas(metric, use_atla
         m._ivf_assign[1] = m._ivf_assign[0]
         q_row = X[r0:r0 + 1]
     else:
-        m.fit(X)
+        m._fit_reference(X, atlas=False)
         q_row = X[:1]
 
     Y_a = m._Y_ref.clone()

@@ -4,7 +4,7 @@ schema_version: 1
 
 context:
   name: meridian-embed
-  version: "0.20.0"
+  version: "0.21.0"
   python_min: "3.10"
 
 package:

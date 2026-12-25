@@ -33,6 +33,23 @@ def test_float_rounding_cannot_drop_a_strictly_better_neighbor(device, ties):
 
 
 @pytest.mark.parametrize("device", DEVICES)
+def test_rows_at_equal_distances_are_kept_by_their_ids(device):
+    # Counts: many rows at the same distance, whose distances in single precision differ from list to list.
+    from meridian._graph_cuda import _query_lists
+    from meridian._list_search import _exact_lists
+    g = torch.Generator().manual_seed(5)
+    x = torch.poisson(torch.full((6500, 8), 0.3), generator=g) - 0.3
+    x, q = x[:6000], x[6000:].to(device)
+    centers = x[torch.randperm(len(x), generator=g)[:6]] + 0.01 * torch.randn(6, 8, generator=g)
+    labels, order = torch.cdist(x, centers).argmin(1).sort(stable=True)
+    x, labels, centers = x[order].to(device), labels.to(device), centers.to(device)
+    search = ListSearch(x, labels, centers, 3)
+    ids, _ = search(q, 15)
+    expected = _exact_lists(x, q, _query_lists(q, centers, 3)[0], search.ends, 15)
+    assert torch.equal(ids.sort(1).values, expected.sort(1).values)
+
+
+@pytest.mark.parametrize("device", DEVICES)
 def test_many_winners_in_one_lane_and_exact_ties(device):
     x = torch.ones(16384, 5, device=device)
     x[::128] = 0

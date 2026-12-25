@@ -122,7 +122,7 @@ def test_v0171_capped_joint_uses_base_steps():
     rng = np.random.default_rng(5)
     X0 = rng.normal(0.0, 1.0, (120, 10)).astype(np.float32)
     X1 = rng.normal(0.0, 1.0, (600, 10)).astype(np.float32)
-    m = MERIDIAN(device="cpu", seed=0, atlas_size=200, n_epochs=700).fit(X0)
+    m = MERIDIAN(device="cpu", seed=0, atlas_size=200, n_epochs=700)._fit_reference(X0, atlas=False)          # a model that does not keep every row
 
     seen_steps = []
     orig_ro = mm._run_optimization

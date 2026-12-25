@@ -354,8 +354,21 @@ def test_cuda_driver_none_fallback(monkeypatch):
     import meridian._opt_cuda as oc
     monkeypatch.setattr(oc, "_get_driver", lambda: None)
     X = np.random.default_rng(0).standard_normal((500, 12)).astype(np.float32)
-    Y = MERIDIAN(device="cuda", n_epochs=130, seed=0).fit_transform(X)
+    Y = MERIDIAN(device="cuda", n_epochs=130, seed=0, compression=0.3).fit_transform(X)
     assert Y.shape == (500, 2) and np.isfinite(Y).all()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_without_cuda_bindings_a_map_of_every_row_is_the_one_of_the_cpu(monkeypatch):
+    import meridian._opt_cuda as oc
+    X = np.random.default_rng(0).standard_normal((500, 12)).astype(np.float32)
+    on_cpu = MERIDIAN(device="cpu", seed=0).fit(X)
+    monkeypatch.setattr(oc, "_get_driver", lambda: None)
+    with pytest.warns(RuntimeWarning, match="needs cuda-bindings"):
+        m = MERIDIAN(device="cuda", seed=0).fit(X)
+    assert m.fit_route_ == {"rows": "all", "reason": None}
+    assert np.abs(m.embedding_ - on_cpu.embedding_).max() < 1e-2 * np.abs(on_cpu.embedding_).max()
+    assert np.isfinite(m.transform(X[:20] + 0.01)).all()
 
 
 def test_tiny_radius_slope_no_cancellation_spike():
@@ -474,9 +487,9 @@ def test_q_zero_column_masked_and_mutant_kills():
     og = mm.compute_developable_macro_metric
     mp.build_population_state = lambda *a, **k: (lambda r: (cap.append([lv["B_tgt"].clone() for lv in r["levels"]]), r)[1])(obp(*a, **k))
     try:
-        MERIDIAN(n_epochs=20, seed=42, device="cpu").fit(Xb)
+        MERIDIAN(n_epochs=20, seed=42, device="cpu")._fit_reference(Xb, atlas=False)
         mm.compute_developable_macro_metric = lambda *a, **k: (lambda r: (r[0], 1e-9, {**r[2], "alpha_geo": 1e-9, "alpha_patch": torch.full((r[0].shape[0],), 1e-9)}))(og(*a, **k))
-        MERIDIAN(n_epochs=20, seed=42, device="cpu").fit(Xb)
+        MERIDIAN(n_epochs=20, seed=42, device="cpu")._fit_reference(Xb, atlas=False)
     finally:
         mp.build_population_state = obp; mm.compute_developable_macro_metric = og
     diffs = [(a - b).abs() for a, b in zip(cap[0], cap[1])]
@@ -502,7 +515,7 @@ def test_partial_fit_joint_uses_population_state():
         return orig_bps(*a, **k)
     pop_mod.build_population_state = spy
     try:
-        m_j = MERIDIAN(device="cpu", seed=0, n_epochs=40).fit(X0)
+        m_j = MERIDIAN(device="cpu", seed=0, n_epochs=40)._fit_reference(X0, atlas=False)              # the direct fit, which the one law does not cover for all options
         calls.clear()
         m_j.partial_fit(X1, freeze_reference=False, n_update_epochs=15)
         assert len(calls) == 1

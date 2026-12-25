@@ -12,4 +12,4 @@ __all__ = [
     "score_ood",
     "place_queries_with_diagnostics",
 ]
-__version__ = "0.20.0"
+__version__ = "0.21.0"

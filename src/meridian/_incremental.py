@@ -357,9 +357,8 @@ def _frozen_reference_relax_new(
         if out_dim_r == 2 and (dev.type != "cuda" or M <= 1024 or neighbors is not None):
             if model.grid_size is None:
                 g_inc = 1024 if dev.type == "cuda" else (256 if N_tot <= 16384 else 512)
-                if dev.type == "cuda" and neighbors is not None:
-                    from ._repulsion_cuda import finest_mesh
-                    g_inc = max(g_inc, finest_mesh(N_tot))                               # a map of every row grows with their number
+                while neighbors is not None and g_inc < 4096 and g_inc * g_inc < 2 * N_tot:
+                    g_inc *= 2                                                           # a map of every row grows with their number
             else:
                 g_inc = int(model.grid_size)
             frozen_field_2d = _FrozenRefField2D(Y_ref_t, Y_new, grid_size=g_inc, core=model.core)
@@ -481,16 +480,25 @@ def _append_every_row(model, X_new, *, step: int, n_update_epochs: int | None) -
             dev = torch.device("cpu")
             x_cpu, y, idx, d, lists = _run_chunk(x_slice_np, y_init_np, dev)
         ood = _merge_ood_state_append(model._ood_state, idx, d)
-        lists = torch.cat([model._ivf_assign.long(), lists])
-        order = lists.argsort(stable=True)                                                # the reference stays in the order of its lists
-        n_old = len(model.embedding_)
-        model._X_ref = torch.cat([model._X_ref, x_cpu])[order]
-        model._Y_ref = torch.cat([model._Y_ref, y])[order]
-        model._ivf_assign = lists[order].to(torch.int32)
-        model._ref_rows = torch.cat([model._ref_rows, torch.arange(n_old, n_old + len(y), dtype=torch.int32)])[order]
-        model._ref_ht_weights = np.concatenate([np.asarray(model._ref_ht_weights), np.ones(len(y))])[order.numpy()]
-        model._ood_state = {**ood, "d_ref": ood["d_ref"][order], "d_near": ood["d_near"][order]}
-        model.embedding_ = np.concatenate([model.embedding_, y.numpy()], axis=0)
+        lists_cat = torch.cat([model._ivf_assign.long(), lists])
+        order = lists_cat.argsort(stable=True)                                            # the reference stays in the order of its lists
+        n_ref = len(model._Y_ref)
+        at = torch.empty_like(order)
+        at[order] = torch.arange(len(order))
+        new_row_ref = at[torch.cat([model._row_ref.long(), torch.arange(n_ref, n_ref + len(y))])].to(torch.int32)
+        new_X_ref = torch.cat([model._X_ref, x_cpu])[order]
+        new_Y_ref = torch.cat([model._Y_ref, y])[order]
+        new_ivf_assign = lists_cat[order].to(torch.int32)
+        new_ht_weights = np.concatenate([np.asarray(model._ref_ht_weights), np.ones(len(y))])[order.numpy()]
+        new_ood_state = {**ood, "d_ref": ood["d_ref"][order], "d_near": ood["d_near"][order]}
+        new_embedding = np.concatenate([model.embedding_, y.numpy()], axis=0)
+        model._X_ref = new_X_ref
+        model._Y_ref = new_Y_ref
+        model._ivf_assign = new_ivf_assign
+        model._row_ref = new_row_ref
+        model._ref_ht_weights = new_ht_weights
+        model._ood_state = new_ood_state
+        model.embedding_ = new_embedding
         model._n_ref, model._dev_cache = len(order), None
     aux_dev = model._query_device()
     try:
@@ -512,7 +520,7 @@ def _append_every_row(model, X_new, *, step: int, n_update_epochs: int | None) -
 def _partial_fit_frozen(model, X_new, *, atlas_size: int, n_update_epochs: int | None = None) -> object:
     """Zero-drift append: existing embedding_[:N_old] stays bit-for-bit unchanged."""
     if getattr(model, "_every_row", False):
-        return _append_every_row(model, X_new, step=max(atlas_size, 4), n_update_epochs=n_update_epochs)
+        return _append_every_row(model, X_new, step=max(model.atlas_size, 4), n_update_epochs=n_update_epochs)
     metric = validate_metric(getattr(model, "metric", "euclidean"))
     dev = get_device(model.device_str)
     X_new_norm = preprocess_transform(X_new, metric, getattr(model, "_x_mean", None), float(getattr(model, "_x_scale", 1.0)))
@@ -766,8 +774,9 @@ def _warm_relax_reference(
     n_update_epochs: int | None,
     mass_pt_np: np.ndarray | None = None,
     f_new_frac: float = 0.0,
+    from_every_row: bool = False,
 ) -> None:
-    """Warm-started Phase-B joint relaxation delegating to the unified meridian._run_optimization."""
+    """Warm-started Phase-B joint relaxation delegating to the unified meridian._run_optimization. from_every_row: Y_init is part of a map of every row."""
     from .meridian import _compute_barycenters, _intrinsic_dim_w2d, _run_optimization
     from .primitives import calibrate_hybrid_affinities
     from .geodesic import compute_developable_macro_metric
@@ -783,7 +792,6 @@ def _warm_relax_reference(
     X_t = torch.as_tensor(X_centered, device=dev, dtype=torch.float32)
     N, _ = X_t.shape
     model._n_ref = N
-    _prev_all_rows = ((getattr(model, "fit_route_", None) or {}).get("rows") == "all" and bool(getattr(model, "_is_atlas", False)))
     model._is_atlas = atlas
     k_eff = min(model.n_neighbors, max(1, N - 1))
     k_shell = min(4 * k_eff, max(1, N - 1))
@@ -863,9 +871,9 @@ def _warm_relax_reference(
         Y = torch.as_tensor(Y_init_np, device=dev, dtype=torch.float32).clone()
         Y = Y - Y.mean(dim=0, keepdim=True)
         # Zero-constant exact 1-D Cauchy KL equilibrium scale s* = argmin_{s<=1} KL(P || Q(s*Y)):
-        # converts an oversized full-row CUDA fit (std ~ sqrt(N_old)) handed into a capped atlas update
+        # converts an oversized map of every row (std ~ sqrt(N_old)) handed into a capped atlas update
         # to the M-atom Cauchy stationary radius, leaving direct-start and landmark fits untouched.
-        if atlas and _prev_all_rows and N >= 8 and edge_src.numel() > 0:
+        if atlas and from_every_row and N >= 8 and edge_src.numel() > 0:
             d2_e = (Y[edge_src] - Y[edge_dst]).square().sum(dim=1).double()
             w_e = edge_w.double()
             w_e_sum = w_e.sum().clamp_min(1e-30)
@@ -1187,8 +1195,26 @@ def _local_anchor_warp(
     return out
 
 
+def _refit_every_row(model, X_new, n_update_epochs: int | None) -> bool:
+    """Joint update of a model that keeps every row: a fit over old and new rows that starts from the present map. False if the memory does not allow it."""
+    x_new = preprocess_transform(X_new, model.metric, model._x_mean, float(model._x_scale))
+    X = np.concatenate([model._X_ref[model._row_ref.long()].numpy(), np.asarray(x_new, dtype=np.float32)])
+    Y = np.concatenate([model.embedding_, model.transform(X_new)])
+    before = dict(model.__dict__)
+    reason = model._optimize_every_row(X, start=Y, n_epochs=n_update_epochs)
+    if reason is not None:
+        model.__dict__.clear()
+        model.__dict__.update(before)
+    model.fit_route_ = {"rows": "landmarks" if reason else "all", "reason": reason}
+    return reason is None
+
+
 def _partial_fit_joint(model, X_new, *, n_update_epochs: int | None, atlas_size: int) -> object:
     """Warm-started joint update: old & new points relax together preserving orientation."""
+    every_row = getattr(model, "_every_row", False)
+    if every_row and _refit_every_row(model, X_new, n_update_epochs):
+        return model
+    every_row = every_row or (getattr(model, "_is_atlas", False) and (getattr(model, "fit_route_", None) or {}).get("rows") == "all")      # or it was one, and its reference was cut down since
     metric = validate_metric(getattr(model, "metric", "euclidean"))
     dev = get_device(model.device_str)
     steps = n_update_epochs
@@ -1262,8 +1288,10 @@ def _partial_fit_joint(model, X_new, *, n_update_epochs: int | None, atlas_size:
 
     _warm_relax_reference(
         model, X_atlas, Y_atlas_init, atlas=True, population_size=N_total,
-        n_update_epochs=steps, mass_pt_np=w_atlas.astype(np.float32), f_new_frac=f_new_frac,
+        n_update_epochs=steps, mass_pt_np=w_atlas.astype(np.float32), f_new_frac=f_new_frac, from_every_row=every_row,
     )
+    if every_row:
+        model.fit_route_ = {"rows": "landmarks", "reason": (getattr(model, "fit_route_", None) or {}).get("reason") or "the reference had been cut down to landmarks"}
 
     from .megascale import project_atlas
     from ._charts import refine
@@ -1320,7 +1348,7 @@ def partial_fit_meridian(
     *,
     freeze_reference: bool = True,
     n_update_epochs: int | None = None,
-    atlas_size: int = 200_000,
+    atlas_size: int | None = None,
 ):
     """Incrementally append/update a MERIDIAN atlas with a new batch X_new."""
     from scipy import sparse
@@ -1350,6 +1378,11 @@ def partial_fit_meridian(
         if len(X_arr) == 0:
             return model
 
+    cap = model.atlas_size if atlas_size is None else int(atlas_size)
     if freeze_reference:
-        return _partial_fit_frozen(model, X_new, atlas_size=atlas_size, n_update_epochs=n_update_epochs)
-    return _partial_fit_joint(model, X_new, n_update_epochs=n_update_epochs, atlas_size=atlas_size)
+        _partial_fit_frozen(model, X_new, atlas_size=cap, n_update_epochs=n_update_epochs)
+    else:
+        _partial_fit_joint(model, X_new, n_update_epochs=n_update_epochs, atlas_size=cap)
+    if atlas_size is not None and getattr(model, "_every_row", False) and len(model._X_ref) > cap:
+        model._keep_landmarks(cap, X_new.shape[0] if sparse.issparse(X_new) else len(X_arr))                # the caller wants a smaller reference; the map stays as it is
+    return model

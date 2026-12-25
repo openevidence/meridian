@@ -941,13 +941,41 @@ _CT_MOM1 = np.float32(1.0 - _CC["mom_b"])
 _CT_RMSB = np.float32(_CC["rms_b"])
 _CT_RMS1 = np.float32(1.0 - _CC["rms_b"])
 
-@njit(cache=True, parallel=True, fastmath=True)
+@njit(inline='always')
+def _powers(r, bits, mantissa, mantissa_bits, w, out):
+    """r[j]**w for 0 <= w <= 1, to about 1e-5 of its value; bits and mantissa_bits are r and mantissa seen as integers."""
+    exponent = np.empty(len(r), np.int32)
+    for j in range(len(r)):
+        mantissa_bits[j] = (bits[j] & 0x7FFFFF) | 0x3F800000
+        exponent[j] = (bits[j] >> 23) - 127
+    scale = w * np.float32(1.0 / 256.0)
+    for j in range(len(r)):
+        # ln(1 + x) = 2 atanh(x / (2 + x)), with the mantissa halved above sqrt(2)
+        big = mantissa[j] > np.float32(1.41421356)
+        m = mantissa[j] * np.float32(0.5) if big else mantissa[j]
+        e = np.float32(exponent[j]) + (np.float32(1.0) if big else np.float32(0.0))
+        s = (m - np.float32(1.0)) / (m + np.float32(1.0))
+        s2 = s * s
+        ln = np.float32(0.69314718) * e + s * (np.float32(2.0) + s2 * (np.float32(0.66666667) + s2 * (np.float32(0.4) + s2 * np.float32(0.28571429))))
+        t = scale * ln
+        p = np.float32(1.0) + t * (np.float32(1.0) + t * (np.float32(0.5) + t * (np.float32(1.0 / 6.0) + t * np.float32(1.0 / 24.0))))
+        p *= p
+        p *= p
+        p *= p
+        p *= p
+        p *= p
+        p *= p
+        p *= p
+        out[j] = p * p
+
+
+@njit(cache=True, parallel=True, fastmath=True, error_model='numpy')
 def _chart_cpu_2d(y, idx, wts, steps_arr, w_iso_arr):
     """Compiled 2D local chart optimizer with per-chart local intrinsic dim nu_g = 1 + w_iso_arr[g]."""
     G, N, k = idx.shape
     frac = np.float32(k) / np.float32(N)
     log_k = np.float32(np.log(float(k)))
-    one = np.float32(1.0)
+    one, zero, tiny = np.float32(1.0), np.float32(0.0), np.float32(1e-12)
     for g in prange(G):
         steps = steps_arr[g]
         if steps <= 0:
@@ -957,30 +985,39 @@ def _chart_cpu_2d(y, idx, wts, steps_arr, w_iso_arr):
         t_floor = _CT_FLOOR * (one - w_iso)
         lr_base = _CT_LR0 + _CT_LRW * w_iso
         att_mult = one - _CT_ATTW * w_iso
-        cx = cy = np.float32(0.0)
+        cx = cy = zero
         for i in range(N):
-            cx += y[g, i, 0]; cy += y[g, i, 1]
-        cx /= np.float32(N); cy /= np.float32(N)
-        z0x = np.empty(N, dtype=np.float32)
-        z0y = np.empty(N, dtype=np.float32)
-        r2m = np.float32(0.0)
+            cx += y[g, i, 0]
+            cy += y[g, i, 1]
+        cx /= np.float32(N)
+        cy /= np.float32(N)
+        z0x, z0y = np.empty(N, np.float32), np.empty(N, np.float32)
+        r, mantissa, rp = np.empty(N, np.float32), np.empty(N, np.float32), np.empty(N, np.float32)
+        bits, mantissa_bits = r.view(np.int32), mantissa.view(np.int32)
+        r2m = zero
         for i in range(N):
-            ax = y[g, i, 0] - cx; ay = y[g, i, 1] - cy
-            z0x[i] = ax; z0y[i] = ay; r2m += ax * ax + ay * ay
+            ax, ay = y[g, i, 0] - cx, y[g, i, 1] - cy
+            z0x[i], z0y[i] = ax, ay
+            r2m += ax * ax + ay * ay
         log_h2 = np.float32(np.log(max(float(r2m / np.float32(N) * frac), 1e-12)))
         count = one
         for t in range(_CT_BWIT):
             inv_h2 = np.exp(-log_h2)
-            msum = dsum = np.float32(0.0)
+            msum = dsum = zero
             for i in range(N):
-                xi = z0x[i]; yi = z0y[i]
+                xi, yi = z0x[i], z0y[i]
                 for j in range(N):
-                    if j != i:
-                        dx = xi - z0x[j]; dy = yi - z0y[j]
-                        r = (dx * dx + dy * dy) * inv_h2
-                        rp = _r_pow_m1_cpu(r, nu)
-                        q = one / (one + r * rp)
-                        msum += q; dsum += q * (one - q)
+                    dx, dy = xi - z0x[j], yi - z0y[j]
+                    r[j] = max((dx * dx + dy * dy) * inv_h2, tiny)
+                _powers(r, bits, mantissa, mantissa_bits, w_iso, rp)
+                m_i = d_i = zero
+                for j in range(N):
+                    q = one / (one + r[j] * rp[j])
+                    m_i += q
+                    d_i += q * (one - q)
+                q = one / (one + r[i] * rp[i])                              # without the row itself
+                msum += m_i - q
+                dsum += d_i - q * (one - q)
             count = max(msum / np.float32(N), np.float32(1e-6))
             err = log_k - np.log(count)
             if abs(err) < _CT_BWTOL:
@@ -988,80 +1025,78 @@ def _chart_cpu_2d(y, idx, wts, steps_arr, w_iso_arr):
             if t < _CT_BWIT - 1:
                 deriv = max(nu * (dsum / np.float32(N)) / count, _CT_BWDMIN)
                 log_h2 += min(max(err / deriv, -_CT_BWCAP), _CT_BWCAP)
-        h2 = max(np.exp(log_h2), np.float32(1e-12))
+        h2 = max(np.exp(log_h2), tiny)
         h = np.sqrt(h2)
         inv_h = one / h
-        tether = np.empty(N, dtype=np.float32)
+        tether = np.empty(N, np.float32)
         for i in range(N):
-            xi = z0x[i]; yi = z0y[i]
-            ms = np.float32(0.0)
+            xi, yi, ms = z0x[i], z0y[i], zero
             for j in range(k):
                 t_id = idx[g, i, j]
-                dx = xi - z0x[t_id]; dy = yi - z0y[t_id]
-                r = (dx * dx + dy * dy) / h2
-                ms += one / (one + r * _r_pow_m1_cpu(r, nu))
-            exc = max((ms / np.float32(k)) * np.float32(N - 1) / count - one, np.float32(0.0))
-            tr = frac / (exc * exc + frac)
-            tether[i] = t_floor + (one - t_floor) * tr
+                dx, dy = xi - z0x[t_id], yi - z0y[t_id]
+                rr = (dx * dx + dy * dy) / h2
+                ms += one / (one + rr * _r_pow_m1_cpu(rr, nu))
+            exc = max((ms / np.float32(k)) * np.float32(N - 1) / count - one, zero)
+            tether[i] = t_floor + (one - t_floor) * frac / (exc * exc + frac)
         for i in range(N):
-            z0x[i] *= inv_h; z0y[i] *= inv_h
-        zx = z0x.copy(); zy = z0y.copy()
-        nx = np.empty(N, dtype=np.float32); ny = np.empty(N, dtype=np.float32)
-        mx = np.zeros(N, dtype=np.float32); my = np.zeros(N, dtype=np.float32)
-        vv = np.zeros(N, dtype=np.float32)
-        ax_b = np.empty(N, dtype=np.float32); ay_b = np.empty(N, dtype=np.float32)
-        rpx_b = np.empty(N, dtype=np.float32); rpy_b = np.empty(N, dtype=np.float32)
-        edx_b = np.empty(N, dtype=np.float32); edy_b = np.empty(N, dtype=np.float32)
+            z0x[i] *= inv_h
+            z0y[i] *= inv_h
         inv_cnt = one / count
+        zx, zy = z0x.copy(), z0y.copy()
+        ax_b, ay_b, bx_b, by_b = np.empty(N, np.float32), np.empty(N, np.float32), np.empty(N, np.float32), np.empty(N, np.float32)
+        ex_b, ey_b = np.empty(N, np.float32), np.empty(N, np.float32)
+        mx, my, vv = np.zeros(N, np.float32), np.zeros(N, np.float32), np.zeros(N, np.float32)
         for t in range(steps):
             for i in range(N):
-                ax_b[i] = np.float32(0.0); ay_b[i] = np.float32(0.0)
+                ax_b[i] = ay_b[i] = zero
             for i in range(N):
-                xi = zx[i]; yi = zy[i]
+                xi, yi = zx[i], zy[i]
                 for j in range(k):
                     tg = idx[g, i, j]
-                    dx = xi - zx[tg]; dy = yi - zy[tg]
-                    r = dx * dx + dy * dy
-                    rp = _r_pow_m1_cpu(r, nu)
-                    w = att_mult * wts[g, i, j] * rp / (one + r * rp)
-                    gx = w * dx; gy = w * dy
-                    ax_b[i] += gx; ay_b[i] += gy
-                    ax_b[tg] -= gx; ay_b[tg] -= gy
-            qtot = np.float32(0.0)
+                    dx, dy = xi - zx[tg], yi - zy[tg]
+                    rr = dx * dx + dy * dy
+                    pw = _r_pow_m1_cpu(rr, nu)
+                    w = att_mult * wts[g, i, j] * pw / (one + rr * pw)
+                    gx, gy = w * dx, w * dy
+                    ax_b[i] += gx
+                    ay_b[i] += gy
+                    ax_b[tg] -= gx
+                    ay_b[tg] -= gy
+            qtot = zero
             for i in range(N):
-                xi = zx[i]; yi = zy[i]
-                rpx = rpy = edx = edy = np.float32(0.0)
+                xi, yi = zx[i], zy[i]
                 for j in range(N):
-                    dx = xi - zx[j]; dy = yi - zy[j]
-                    r = dx * dx + dy * dy
-                    if j != i:
-                        rp = _r_pow_m1_cpu(r, nu)
-                        q = one / (one + r * rp)
-                        qtot += q
-                        wr = rp * q * q
-                        rpx += wr * dx; rpy += wr * dy
-                    we = _CT_EDW / (one + r)
-                    sbx = xi - z0x[j]; sby = yi - z0y[j]
-                    ue = _CT_EDW / (one + sbx * sbx + sby * sby)
-                    edx += we * dx - ue * sbx
-                    edy += we * dy - ue * sby
-                rpx_b[i] = rpx; rpy_b[i] = rpy
-                edx_b[i] = edx; edy_b[i] = edy
+                    dx, dy = xi - zx[j], yi - zy[j]
+                    r[j] = max(dx * dx + dy * dy, tiny)
+                _powers(r, bits, mantissa, mantissa_bits, w_iso, rp)
+                q_i = rx = ry = ex = ey = zero
+                for j in range(N):
+                    dx, dy = xi - zx[j], yi - zy[j]
+                    q = one / (one + r[j] * rp[j])
+                    q_i += q
+                    wr = rp[j] * q * q
+                    rx += wr * dx
+                    ry += wr * dy
+                    sx, sy = xi - z0x[j], yi - z0y[j]                         # the energy distance to the places at the start
+                    we, ue = _CT_EDW / (one + r[j]), _CT_EDW / (one + sx * sx + sy * sy)
+                    ex += we * dx - ue * sx
+                    ey += we * dy - ue * sy
+                qtot += q_i - one / (one + r[i] * rp[i])
+                bx_b[i], by_b[i] = rx, ry
+                ex_b[i], ey_b[i] = ex, ey
             z_mean = max(qtot / np.float32(N), np.float32(1e-6))
             rep_scale = (np.float32(2.0) - w_iso) / ((one - w_iso) * z_mean + w_iso * count)
             u_s = np.float32(t) / np.float32(steps)
             lr_s = lr_base * (one - u_s * u_s)
             for i in range(N):
-                gx = ax_b[i] - rep_scale * rpx_b[i] - edx_b[i] * inv_cnt + tether[i] * (zx[i] - z0x[i])
-                gy = ay_b[i] - rep_scale * rpy_b[i] - edy_b[i] * inv_cnt + tether[i] * (zy[i] - z0y[i])
+                gx = ax_b[i] - rep_scale * bx_b[i] - ex_b[i] * inv_cnt + tether[i] * (zx[i] - z0x[i])
+                gy = ay_b[i] - rep_scale * by_b[i] - ey_b[i] * inv_cnt + tether[i] * (zy[i] - z0y[i])
                 mx[i] = _CT_MOMB * mx[i] + _CT_MOM1 * gx
                 my[i] = _CT_MOMB * my[i] + _CT_MOM1 * gy
                 vv[i] = _CT_RMSB * vv[i] + _CT_RMS1 * (gx * gx + gy * gy)
                 st = lr_s / (np.sqrt(vv[i]) + np.float32(1e-6))
-                nx[i] = zx[i] - st * mx[i]
-                ny[i] = zy[i] - st * my[i]
-            for i in range(N):
-                zx[i] = nx[i]; zy[i] = ny[i]
+                zx[i] -= st * mx[i]
+                zy[i] -= st * my[i]
         for i in range(N):
             y[g, i, 0] = zx[i] * h + cx
             y[g, i, 1] = zy[i] * h + cy
