@@ -1,16 +1,15 @@
 # MERIDIAN
 
-[![Paper PDF](https://img.shields.io/badge/Paper-PDF-b31b1b.svg)](https://github.com/openevidence/meridian/blob/main/paper/MERIDIAN.pdf)
 [![PyPI](https://img.shields.io/pypi/v/meridian-embed.svg)](https://pypi.org/project/meridian-embed/)
 [![CI](https://github.com/openevidence/meridian/actions/workflows/ci.yml/badge.svg)](https://github.com/openevidence/meridian/actions/workflows/ci.yml)
 
 https://github.com/user-attachments/assets/e0ce1ad6-e28f-4232-8fa7-b83f8a99a421
 
-**MERIDIAN** (`meridian-embed`) is a manifold embedding library for single-cell and tabular data with zero dataset-specific tuning knobs. It keeps local neighborhoods and global geometry intact in the same layout, unrolls curved manifolds without distorting flat clouds, and supports zero-drift out-of-sample projection and streaming updates from small tables up to multi-million-cell atlases.
+**MERIDIAN** (`meridian-embed`) is a manifold embedding library for single-cell and tabular data with zero dataset-specific tuning knobs. It preserves local neighborhoods and global geometry in the same layout, unrolls curved manifolds without distorting flat clouds, and supports zero-drift out-of-sample projection and streaming updates from small tables up to multi-million-cell atlases.
 
 ![Four panels comparing MERIDIAN with other embedding methods. A: highest mean local neighbor recall (0.36) and global distance correlation (0.87) of eight methods. B: least CPU memory (420 MiB) and second-fastest fit (18.8 s) of seven. C: 4.7 to 5.5 times less total memory on a GPU. D: fastest, least memory and highest recall on 1.3M cells.](docs/meridian-benchmarks.png)
 
-*Benchmarks across twenty unseen real datasets on matched hardware and a 1.3M-cell mouse brain atlas. In panel A, MERIDIAN leads the runner-up by 0.04 neighbor recall (95% CI 0.03–0.05) and 0.03 distance Spearman (0.02–0.04), paired over the twenty datasets. AnchorMap fits faster on CPU at 2.3× the memory, and cuML UMAP is faster on repeat small-dataset GPU fits; TorchDR UMAP (79 s, 8.4 GiB) is omitted from panel C. Measured on MERIDIAN 0.27 (same embedding algorithm as the current release).*
+*Twenty unseen real datasets on matched hardware and a 1.3M-cell mouse brain atlas (measured on MERIDIAN 0.27, same embedding algorithm as the current release). In panel A, MERIDIAN leads the runner-up by 0.04 neighbor recall (95% CI 0.03–0.05) and 0.03 distance Spearman (0.02–0.04). In panel B, UMAP was run deterministically (`random_state` fixed, which single-threads `umap-learn`); with `n_jobs=8` and `random_state=None`, warm multi-threaded UMAP 0.6.1 runs near parity with MERIDIAN on warm CPU wall time, while MERIDIAN still leads on cold start (no JIT delay), 2.2–5.1× lower peak RAM, multi-thread determinism, and local+global recall. Panel D compares default `cuML UMAP` and `AnchorMap GPU` on one H100; TorchDR UMAP (79 s, 8.4 GiB) is omitted from panel C. Run [`benchmarks/reproduce_public.py`](benchmarks/reproduce_public.py) to benchmark MERIDIAN against UMAP, openTSNE, PaCMAP, and AnchorMap on public datasets on your own machine.*
 
 ## Install
 
@@ -40,7 +39,7 @@ model.partial_fit(X_more)
 all_coords = model.embedding_
 ```
 
-For Scanpy and AnnData workflows, use the drop-in helper without adding hard dependencies:
+For Scanpy and AnnData workflows, pass a PCA or low-dimensional representation (`use_rep="X_pca"`):
 
 ```python
 from meridian import embed_anndata
@@ -53,8 +52,8 @@ embed_anndata(adata, use_rep="X_pca")  # writes adata.obsm["X_meridian"]
 - **Local and global structure together:** Leads UMAP, openTSNE, PaCMAP, TriMap, PHATE, and AnchorMap on both local neighbor preservation and global distance order across unseen real datasets, with zero dataset-specific hyperparameter tuning.
 - **Curved manifolds without false unrolling:** Detects genuine intrinsic curvature (such as rolled sheets) and lays them flat while leaving flat or Gaussian clouds intact across structureless null controls.
 - **Zero-drift out-of-sample projection and novelty scoring:** Maps unseen cells onto a frozen reference without moving reference points, and calibrates out-of-distribution novelty strictly from local neighborhood isolation so diffuse or rare subpopulations are not falsely flagged.
-- **Light and fast on both CPU and GPU:** Uses no PyTorch. Compiled CPU kernels run deterministically across thread counts using the lowest peak memory of any nonlinear method tested, while native GPU kernels use 4.7–5.5× less total memory (host RAM plus GPU VRAM) than cuML UMAP or AnchorMap GPU and embed 1.3M cells directly in under five seconds on one H100.
-- **Direct biological data support:** Accepts NumPy arrays, sparse CSR matrices, `AnnData` objects, and zero-dependency `.pbx` v1 files (local or over HTTP/HTTPS) directly across `fit()`, `transform()`, `partial_fit()`, and `embed_anndata()`.
+- **Low memory and fast cold starts on CPU and GPU:** Uses no PyTorch. Compiled Linux CPU kernels are deterministic across thread counts and use the lowest peak memory of any nonlinear method tested (2.2–5.1× below UMAP), while native GPU kernels use 4.7–5.5× less total memory (host RAM plus GPU VRAM) than cuML UMAP or AnchorMap GPU and embed 1.3M cells directly in under five seconds on one H100.
+- **Direct biological data support:** Accepts NumPy arrays, sparse CSR matrices, `AnnData` objects, and zero-dependency `.pbx` files (local or over HTTP/HTTPS) directly across `fit()`, `transform()`, `partial_fit()`, and `embed_anndata()`.
 
 ## How It Works
 
@@ -62,14 +61,15 @@ MERIDIAN builds a scale-invariant neighborhood graph from the input data, tests 
 
 ## Limitations and Trade-Offs
 
-- **Repeat small-dataset speed:** On 8-thread CPUs, AnchorMap fits slightly faster on average while using 2.3× more memory; on repeat small-dataset GPU fits, cuML UMAP is faster on average while using 4.8× more total memory. MERIDIAN leads both on average cold-start GPU time and on million-cell GPU atlases.
-- **Host-backed GPU streaming:** When an atlas exceeds GPU memory, MERIDIAN streams rows from host RAM to preserve full-row neighbor quality at the cost of higher host memory and wall time than landmark subsampling.
+- **Sparse high-dimensional inputs:** `fit()` densifies sparse CSR inputs to `(N, D)` `float32` internally. For large single-cell or gene-by-cell matrices, pass a reduced representation such as PCA (`use_rep="X_pca"`, typically 30–100 dimensions) rather than raw gene counts.
+- **Multi-modal class layouts:** Because MERIDIAN prioritizes faithful global distance order alongside local neighborhoods, datasets with distinct within-class sub-modes (such as handwritten digit styles in MNIST) can separate into multiple sub-clusters rather than collapsing each class into one isolated island.
+- **Warm repeat speed on small datasets:** On 8-thread CPUs, AnchorMap fits slightly faster on average (at 2.3× more memory) and multi-threaded UMAP (`random_state=None`) runs near parity on warm fits; on repeat small-dataset GPU fits, cuML UMAP is faster on average (at 4.8× more total memory). MERIDIAN leads on cold-start speed, peak memory, and million-cell GPU atlases.
 - **Fixed design constants:** MERIDIAN has zero dataset-specific tuning knobs and documents its nine fixed internal design constants openly in [`docs/design-constants.md`](docs/design-constants.md).
 
 ## Documentation and History
 
-- **Paper:** [`paper/MERIDIAN.pdf`](paper/MERIDIAN.pdf)
-- **Full release history & versioned benchmarks:** [`CHANGELOG.md`](CHANGELOG.md)
+- **Public reproducibility script:** [`benchmarks/reproduce_public.py`](benchmarks/reproduce_public.py)
+- **Release history:** [`CHANGELOG.md`](CHANGELOG.md)
 - **Design constants audit:** [`docs/design-constants.md`](docs/design-constants.md)
 - **Citation:** [`CITATION.cff`](CITATION.cff)
 
