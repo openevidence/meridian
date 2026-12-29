@@ -1989,7 +1989,7 @@ class MERIDIAN:
         """Reduce a reference of every row to atlas_size landmarks.
 
         Rows are drawn without replacement with weight 1 / sqrt(rows in their inverted list), as on the landmark
-        route; the inverse inclusion probabilities weight the Sinkhorn marginals. The last n_new rows of the data came
+        route; the population per selected row in each represented list weights the Sinkhorn marginals. The last n_new rows of the data came
         as a batch: they and the older rows share the landmarks in proportion to the roots of their numbers, so that a
         few cells of a new kind are not lost among many old ones.
         """
@@ -2336,6 +2336,8 @@ class MERIDIAN:
         A model that keeps every row as its reference keeps the new ones, too. With ``atlas_size``, it keeps no more than
         that many landmarks after the update.
         """
+        if atlas_size is not None and int(atlas_size) < 4:
+            raise ValueError(f"atlas_size must be >= 4, got {atlas_size}")
         if not getattr(self, "has_latent_structure_", True):
             from scipy import sparse as _sp
             shp = X_new.shape if _sp.issparse(X_new) else np.asarray(X_new).shape

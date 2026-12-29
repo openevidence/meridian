@@ -9,39 +9,47 @@ from sklearn.metrics import silhouette_score, roc_auc_score
 import torch
 
 
-def _exact_knn(X: np.ndarray, Q: np.ndarray, k: int, exclude_self: bool = False, device: str = "cuda") -> np.ndarray:
-    """Exact top-k Euclidean neighbors of Q in X using batched PyTorch (GPU if available, else CPU)."""
+def _sq_distances(Q: torch.Tensor, X: torch.Tensor) -> torch.Tensor:
+    """Squared Euclidean distances from coordinate differences in float64.
+
+    |q|^2 + |x|^2 - 2 q.x cancels when the data lie far from the origin, so a pure translation
+    changes the ranking. Differences are taken first here, avoiding that subtraction. Input rounding still matters.
+    """
+    return torch.cdist(Q, X, compute_mode="donot_use_mm_for_euclid_dist").square_()
+
+
+def _exact_knn(X: np.ndarray, Q: np.ndarray, k: int, exclude_self: bool = False, device: str = "cuda",
+               query_ids: np.ndarray | None = None) -> np.ndarray:
+    """Exact top-k Euclidean neighbors of Q in X using batched PyTorch (GPU if available, else CPU).
+
+    With exclude_self, query_ids[i] is the row of X that Q[i] is. It may be left out only if Q is X. Ties follow torch.topk.
+    """
     use_gpu = (device == "cuda") and torch.cuda.is_available()
     dev = torch.device("cuda" if use_gpu else "cpu")
-    X_t = torch.as_tensor(X, dtype=torch.float32, device=dev)
-    Q_t = torch.as_tensor(Q, dtype=torch.float32, device=dev)
-    X_norm = (X_t * X_t).sum(dim=1)
+    X_t = torch.as_tensor(X, dtype=torch.float64, device=dev)
+    Q_t = torch.as_tensor(Q, dtype=torch.float64, device=dev)
     N = X_t.shape[0]
     M = Q_t.shape[0]
-    k_eff = min(k + (1 if exclude_self else 0), N)
-    bs = 2048 if use_gpu else 512
+    if exclude_self:
+        if query_ids is None:
+            if Q is not X:
+                raise ValueError("exclude_self needs query_ids unless Q is X")
+            query_ids = np.arange(N)
+        query_ids = np.asarray(query_ids)
+        if (query_ids.shape != (M,) or query_ids.dtype.kind not in "iu"
+                or np.any(query_ids < 0) or np.any(query_ids >= N)):
+            raise ValueError("query_ids must hold one row of X per query")
+        ids = torch.as_tensor(query_ids, dtype=torch.long, device=dev)
+    if not 1 <= k <= N - int(exclude_self):
+        raise ValueError(f"k={k} outside 1..{N - int(exclude_self)}")
+    bs = 1024 if use_gpu else 256
     out = np.empty((M, k), dtype=np.int32)
     with torch.no_grad():
         for i in range(0, M, bs):
-            q = Q_t[i:i+bs]
-            q_norm = (q * q).sum(dim=1, keepdim=True)
-            d2 = q_norm + X_norm.unsqueeze(0) - 2.0 * (q @ X_t.T)
+            d2 = _sq_distances(Q_t[i:i+bs], X_t)
             if exclude_self:
-                # Mask exact self index assuming Q is a subset or full X
-                pass
-            _, idx = torch.topk(d2, k=k_eff, dim=1, largest=False, sorted=True)
-            idx_np = idx.cpu().numpy()
-            if exclude_self:
-                # Drop self if present at col 0 or anywhere in row
-                rows = np.arange(i, min(i + bs, M))
-                cleaned = np.empty((len(rows), k), dtype=np.int32)
-                for r_idx, global_i in enumerate(rows):
-                    row = idx_np[r_idx]
-                    mask = row != global_i
-                    cleaned[r_idx] = row[mask][:k]
-                out[i:i+bs] = cleaned
-            else:
-                out[i:i+bs] = idx_np[:, :k]
+                d2[torch.arange(len(d2), device=dev), ids[i:i+bs]] = float("inf")
+            out[i:i+bs] = torch.topk(d2, k=k, dim=1, largest=False, sorted=True).indices.cpu().numpy()
     return out
 
 
@@ -49,28 +57,28 @@ def _exact_trust_cont(X: np.ndarray, Y: np.ndarray, probe_idx: np.ndarray, k: in
     """Exact Venna-Kaski Trustworthiness & Continuity + exact k-NN recall (k=15 and k=100) on probe_idx against FULL X, Y."""
     use_gpu = (device == "cuda") and torch.cuda.is_available()
     dev = torch.device("cuda" if use_gpu else "cpu")
-    X_t = torch.as_tensor(X, dtype=torch.float32, device=dev)
-    Y_t = torch.as_tensor(Y, dtype=torch.float32, device=dev)
-    X_norm = (X_t * X_t).sum(dim=1)
-    Y_norm = (Y_t * Y_t).sum(dim=1)
+    X_t = torch.as_tensor(X, dtype=torch.float64, device=dev)
+    Y_t = torch.as_tensor(Y, dtype=torch.float64, device=dev)
     N = X.shape[0]
     P = len(probe_idx)
+    if not P or not 1 <= k < N / 2:
+        raise ValueError("trustworthiness requires probes and 1 <= k < N/2")
     k_meso = min(100, N - 1)
+    if k > k_meso:
+        raise ValueError("k cannot exceed 100")
 
     t_sum = 0.0
     c_sum = 0.0
     rec15_sum = 0.0
     rec100_sum = 0.0
-    bs = 512 if use_gpu else 128
+    bs = 256 if use_gpu else 64
 
     with torch.no_grad():
         for start in range(0, P, bs):
             p_ids = probe_idx[start:start+bs]
             p_t = torch.as_tensor(p_ids, dtype=torch.long, device=dev)
-            qx = X_t[p_t]
-            qy = Y_t[p_t]
-            dx2 = (qx * qx).sum(1, keepdim=True) + X_norm.unsqueeze(0) - 2.0 * (qx @ X_t.T)
-            dy2 = (qy * qy).sum(1, keepdim=True) + Y_norm.unsqueeze(0) - 2.0 * (qy @ Y_t.T)
+            dx2 = _sq_distances(X_t[p_t], X_t)
+            dy2 = _sq_distances(Y_t[p_t], Y_t)
             # Set self distance to +inf so self is never a neighbor
             row_range = torch.arange(len(p_ids), device=dev)
             dx2[row_range, p_t] = float("inf")
@@ -89,13 +97,13 @@ def _exact_trust_cont(X: np.ndarray, Y: np.ndarray, probe_idx: np.ndarray, k: in
             for col in range(k):
                 # Trustworthiness: rank in X of the col-th Y-neighbor
                 r_x = (dx2 < dx_at_ny[:, col:col+1]).sum(dim=1) + 1  # 1-indexed
-                excess_t = torch.clamp(r_x - k, min=0).float()
+                excess_t = torch.clamp(r_x - k, min=0)
                 t_sum += float(excess_t.sum().item())
 
             dy_at_nx = torch.gather(dy2, 1, nx_15)
             for col in range(k):
                 r_y = (dy2 < dy_at_nx[:, col:col+1]).sum(dim=1) + 1
-                excess_c = torch.clamp(r_y - k, min=0).float()
+                excess_c = torch.clamp(r_y - k, min=0)
                 c_sum += float(excess_c.sum().item())
 
             # Exact recall@15 and recall@100
@@ -175,30 +183,25 @@ def evaluate_embedding(
 
     if y is not None:
         # 15-NN label purity on ALL probe points against FULL Y
-        ny15 = _exact_knn(Y, Y[probe_idx], k=15, exclude_self=False, device=device)
-        # Exclude self if it appears
-        # Re-query k=16 and drop self
-        ny16 = _exact_knn(Y, Y[probe_idx], k=16, exclude_self=False, device=device)
-        purities = np.empty(len(probe_idx), dtype=np.float32)
-        for idx_r, pi in enumerate(probe_idx):
-            nbrs = ny16[idx_r]
-            nbrs = nbrs[nbrs != pi][:15]
-            purities[idx_r] = float(np.mean(y[nbrs] == y[pi]))
+        ny15 = _exact_knn(Y, Y[probe_idx], k=15, exclude_self=True, device=device, query_ids=probe_idx)
+        purities = (y[ny15] == y[probe_idx][:, None]).mean(axis=1)
         metrics["knn15_purity"] = float(np.mean(purities))
 
-        # Macro-class purity (rare classes weighted equally)
+        # Macro-class purity (classes weighted equally). Classes with fewer than 3 probes are left out of
+        # knn15_macro_purity: how many, and the mean over every class that was probed, are reported next to it.
         uniq = np.unique(y)
-        class_p = []
-        for c in uniq:
-            m = y[probe_idx] == c
-            if m.sum() >= 3:
-                class_p.append(float(np.mean(purities[m])))
-        metrics["knn15_macro_purity"] = float(np.mean(class_p)) if class_p else metrics["knn15_purity"]
+        counts = np.array([int(np.sum(y[probe_idx] == c)) for c in uniq])
+        class_p = np.array([float(np.mean(purities[y[probe_idx] == c])) if n else np.nan for c, n in zip(uniq, counts)])
+        kept = counts >= 3
+        metrics["knn15_macro_purity"] = float(np.mean(class_p[kept])) if kept.any() else metrics["knn15_purity"]
+        metrics["knn15_macro_purity_all_probed"] = float(np.mean(class_p[counts > 0]))
+        metrics["knn15_macro_classes"] = float(np.sum(kept))
+        metrics["knn15_macro_classes_omitted"] = float(np.sum(~kept))
 
-        # Silhouette in 2D (crisp cluster separation — computed on deterministic 10k stratified sample)
+        # Silhouette on a uniform sample of up to 10,000 rows.
         if len(uniq) >= 2:
             sil_idx = rng.choice(N, size=min(10000, N), replace=False)
-            if len(np.unique(y[sil_idx])) >= 2:
+            if 2 <= len(np.unique(y[sil_idx])) < len(sil_idx):
                 metrics["silhouette_2d"] = float(silhouette_score(Y[sil_idx], y[sil_idx]))
 
         # Inter-cluster centroid global geometry & mesoscale centroid k-NN

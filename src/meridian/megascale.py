@@ -9,6 +9,7 @@ from __future__ import annotations
 import copy
 import math
 import time
+import warnings
 
 import numpy as np
 from . import _arrays as xp
@@ -18,14 +19,38 @@ from ._metrics import normalize_chunk_torch, normalize_rows_float32, preprocess_
 from .primitives import density_tempered_seeding, get_device
 
 
+def _cover_cells(times, ids, cells, first_times, first_ids):
+    """Give every nonempty cell a place in the sample, if there are enough places.
+
+    times, ids, cells: arrivals already picked. first_times, first_ids: earliest arrival of every cell (inf if empty).
+    A missing cell gets its earliest arrival, in place of the latest arrival of a cell that has several. Each cell
+    keeps its own earliest arrivals, so within a cell the sample stays uniform.
+    """
+    held = np.bincount(cells, minlength=len(first_times))
+    missing = np.flatnonzero(np.isfinite(first_times) & (held == 0))
+    if len(missing) == 0 or np.count_nonzero(np.isfinite(first_times)) > len(ids):
+        return ids, cells
+    ids, cells = ids.copy(), cells.copy()
+    places = iter(np.argsort(-times, kind="stable"))
+    for c in missing:
+        at = next(i for i in places if held[cells[i]] > 1)
+        held[cells[at]] -= 1
+        ids[at], cells[at] = first_ids[c], c
+    return ids, cells
+
+
 def _choose_atlas_weighted(x, size, device, seed, metric="euclidean"):
-    """Full-corpus streaming density-tempered sample with exact Horvitz-Thompson weights.
+    """Full-corpus streaming density-tempered sample with post-stratified weights.
 
     Fits a sqrt-codebook on a bounded sample, streams ALL N rows in memory-bounded chunks to
     compute exact global cell populations (and exact full-corpus Chan/Welford mean/scale for
-    Euclidean inputs), selects the top `size` arrivals under exponential clocks weighted by
-    sqrt(n_cell), and computes exact post-stratified Horvitz-Thompson weights
-    w_tilde_i = (size / N) * (n_{c(i)} / m_{c(i)}) summing to `size`.
+    Euclidean inputs), starts with the first `size` arrivals under exponential clocks weighted by
+    sqrt(n_cell), and computes post-stratified weights
+    proportional to n_cell / selected_in_cell, summing to `size`.
+
+    These are not inverse inclusion probabilities. They give every cell its exact share n_c / N provided
+    every nonempty cell is in the sample, which _cover_cells ensures whenever `size` allows it. With fewer
+    places than nonempty cells the shares are those among the cells that were drawn.
     """
     from scipy import sparse
     n = int(x.shape[0])
@@ -109,13 +134,23 @@ def _choose_atlas_weighted(x, size, device, seed, metric="euclidean"):
         del cell_chunks
         times = rng.standard_exponential(n) * sqrt_counts[all_cells]
         pick = np.argpartition(times, size - 1)[:size]
-        pick.sort()
         pick_cells = all_cells[pick].astype(np.int64, copy=False)
+        if np.count_nonzero(np.bincount(pick_cells, minlength=len(counts))) < np.count_nonzero(counts):
+            first_times = np.full(len(counts), np.inf)
+            np.minimum.at(first_times, all_cells, times)
+            first_ids = np.full(len(counts), -1, dtype=np.int64)
+            at = np.flatnonzero(times == first_times[all_cells])
+            first_ids[all_cells[at]] = at
+            pick, pick_cells = _cover_cells(times[pick], pick, pick_cells, first_times, first_ids)
+        order = np.argsort(pick)
+        pick, pick_cells = pick[order], pick_cells[order]
         del all_cells
     else:
         best_times = np.empty(0, dtype=np.float64)
         best_ids = np.empty(0, dtype=np.int64)
         best_cells = np.empty(0, dtype=np.int64)
+        first_times = np.full(len(counts), np.inf)
+        first_ids = np.full(len(counts), -1, dtype=np.int64)
         for a in range(0, n, chunk):
             b = min(a + chunk, n)
             part = x_src[a:b].toarray() if is_sp else np.ascontiguousarray(x_src[a:b])
@@ -124,6 +159,10 @@ def _choose_atlas_weighted(x, size, device, seed, metric="euclidean"):
             t_blk = rng.standard_exponential(b - a) * sqrt_counts[c_ids]
             id_blk = np.arange(a, b, dtype=np.int64)
             c_blk = c_ids.astype(np.int64, copy=False)
+            blk_first = np.full(len(counts), np.inf)
+            np.minimum.at(blk_first, c_blk, t_blk)
+            at = np.flatnonzero((t_blk == blk_first[c_blk]) & (t_blk < first_times[c_blk]))
+            first_times[c_blk[at]], first_ids[c_blk[at]] = t_blk[at], id_blk[at]
             if len(best_times) == 0:
                 if len(t_blk) <= size:
                     best_times, best_ids, best_cells = t_blk, id_blk, c_blk
@@ -139,11 +178,16 @@ def _choose_atlas_weighted(x, size, device, seed, metric="euclidean"):
                 else:
                     sel = np.argpartition(comb_t, size - 1)[:size]
                     best_times, best_ids, best_cells = comb_t[sel], comb_i[sel], comb_c[sel]
+        best_ids, best_cells = _cover_cells(best_times, best_ids, best_cells, first_times, first_ids)
         ord_id = np.argsort(best_ids)
         pick = best_ids[ord_id]
         pick_cells = best_cells[ord_id]
 
     m_c = np.bincount(pick_cells, minlength=len(counts))
+    missing = int(counts[m_c == 0].sum())
+    if missing:
+        warnings.warn(f"Atlas omits cells containing {missing} of {n} rows. Weights cover represented cells only.",
+                      RuntimeWarning, stacklevel=2)
     w_raw = counts[pick_cells].astype(np.float64) / np.maximum(m_c[pick_cells], 1).astype(np.float64)
     w_sum = float(w_raw.sum())
     w_tilde = (w_raw * (float(size) / max(w_sum, 1e-12))).astype(np.float32)

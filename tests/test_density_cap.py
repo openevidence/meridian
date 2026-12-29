@@ -327,11 +327,12 @@ def test_structureless_controls_smoke_in_megascale():
     rr = 10.0 * np.sqrt(rng.uniform(0.0, 1.0, 8000))
     X_disc = np.c_[rr * np.cos(th), rr * np.sin(th)].astype(np.float32)
     for name, X in (("blobs8_voids", X_blobs), ("gauss1", X_g1), ("disc2d", X_disc)):
-        # atlas_size=3000 (< N=8,000-12,000) exercises the N > atlas_size path on all three controls.
+        # Request the core solver explicitly. The default can optimise all rows above the cap.
         f4s, f2s = [], []
         for sd in (42, 43, 44, 45, 46):
-            m = MERIDIAN(device=dev, seed=sd, atlas_size=3000)
+            m = MERIDIAN(device=dev, seed=sd, atlas_size=3000, core=True)
             Y = m.fit_transform(X)
+            assert m.fit_route_["rows"] == "landmarks" and len(m._X_ref) == 3000
             assert float(getattr(m, "alpha_geo_", 0.0)) == 0.0, f"{name} false unroll: alpha_geo={m.alpha_geo_}"
             if name == "blobs8_voids":
                 # Measure 4-fold lattice power and 2-fold stripe power inside each blob (eliminates empty-void

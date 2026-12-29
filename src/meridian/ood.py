@@ -88,6 +88,10 @@ def fit_ood_state(
     For the places of new rows the state also holds how many rows have each row among their k nearest (listed), and how far its own k nearest reach (d_far).
     """
     with xp.no_grad():
+        if valid is not None:
+            # Mask before arithmetic or indexing. Zero weight cannot cancel a NaN.
+            ref_knn_dists = xp.where(valid, ref_knn_dists, xp.zeros_like(ref_knn_dists))
+            ref_knn_idx = xp.where(valid, ref_knn_idx, xp.zeros_like(ref_knn_idx))
         w_sh = _shell_weights(ref_knn_dists, valid)
         if valid is None:
             d_ref = ref_knn_dists.mean(dim=1).clamp_min(1e-12)
@@ -142,6 +146,8 @@ def score_ood(
             scale = (ood_dev_state["d_ref"][q_idx] * _shell_weights(q_dists)).sum(dim=1).clamp_min(1e-12)
             k_pow: int | xp.Tensor = q_idx.shape[1]
         else:
+            q_dists = xp.where(valid, q_dists, xp.zeros_like(q_dists))
+            q_idx = xp.where(valid, q_idx, xp.zeros_like(q_idx))
             vf = valid.to(q_dists.dtype)
             cnt = vf.sum(dim=1)
             has = cnt > 0
@@ -167,8 +173,8 @@ def score_ood(
             novelty = (xp.log(scale) - st_s[0]) / st_s[1] + novelty
 
         # Chance a score larger than k independent reference scores
-        # would be at least this surprising. Averaged over a continuous
-        # null, the unsupported fraction is 1/(k+1). Use a strict rank
+        # would be at least this surprising. For a population CDF this fraction averages
+        # 1/(k+1) under a continuous null. Here we use a finite empirical rank
         # for ties: a score equal to every reference is unexceptional.
         null = ood_dev_state["null"]
         denom = null.new_full((), len(null), dtype=xp.float64)
