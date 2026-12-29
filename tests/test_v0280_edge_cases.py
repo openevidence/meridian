@@ -103,20 +103,16 @@ def test_embed_anndata_zero_feature_and_backed_hdf5_torch_free(tmp_path):
     anndata = pytest.importorskip("anndata")
     rng = np.random.default_rng(19)
 
-    # 1. Documented (20, 0) zero-feature dense & CSR contract (in-memory AND backed HDF5!)
+    # 1. (20, 0) zero-feature dense & CSR inputs hash deterministically and raise ValueError in embed_anndata!
     for tag, mat in (
         ("dense_n0", np.empty((20, 0), dtype=np.float32)),
         ("csr_n0", sparse.csr_matrix((20, 0), dtype=np.float32)),
         ("csc_n0", sparse.csc_matrix((20, 0), dtype=np.float32)),
     ):
-        ad = anndata.AnnData(X=mat)
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", UserWarning)
-            _, m = embed_anndata(ad, device="cpu", seed=0, return_model=True)
-        assert ad.obsm["X_meridian"].shape == (20, 0)
-        assert m.has_latent_structure_ is False
-        h_mem = ad.uns["meridian_provenance"]["input_sha256"]
+        h_mem = _input_sha256(mat)
         assert len(h_mem) == 64
+        with pytest.raises(ValueError, match="at least 1 feature"):
+            embed_anndata(anndata.AnnData(X=mat), device="cpu", seed=0)
 
         p_h5 = tmp_path / f"{tag}.h5ad"
         anndata.AnnData(X=mat).write_h5ad(p_h5)
@@ -124,6 +120,8 @@ def test_embed_anndata_zero_feature_and_backed_hdf5_torch_free(tmp_path):
         b2 = anndata.read_h5ad(p_h5, backed="r")
         try:
             assert _input_sha256(b1.X) == _input_sha256(b2.X) == h_mem
+            with pytest.raises(ValueError, match="at least 1 feature"):
+                embed_anndata(b1, device="cpu", seed=0)
         finally:
             b1.file.close()
             b2.file.close()

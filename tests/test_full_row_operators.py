@@ -9,18 +9,27 @@ pytestmark = pytest.mark.skipif(not torch.cuda.is_available() or _get_driver() i
                                  reason="needs a CUDA device and cuda-bindings")
 
 
-def _push(y, charge, grid):
+class _Given:
+    """Weights of the rows that no epoch changes."""
+
+    def __init__(self, weight):
+        self.weight = weight
+
+    def update(self, load, count, total):
+        pass
+
+
+def _push(y, weight, grid):
     from meridian._repulsion_cuda import CauchyRepulsion2D
-    # Freeze arbitrary positive charges, independent of the patch solver.
-    p = CauchyRepulsion2D(len(y), y.device, grid, normaliser=object())
-    p.charge, p.Z_charge, p.Z_last = charge.clone(), 1., 1.
-    p.pot_c, p.grad_c = torch.empty_like(charge), torch.empty_like(y)
+    # Freeze arbitrary positive weights, independent of the patch solver.
+    p = CauchyRepulsion2D(len(y), y.device, grid, _Given(weight))
     p(y, keep=True)
     return p
 
 
 def _kernel(a, b):
-    return (1. + (a.double()[:, None] - b.double()).square().sum(2)).reciprocal()
+    """The Cauchy density of a plane, (1 + d^2 / a)^-a with a = 3 / 2."""
+    return (1. + (a.double()[:, None] - b.double()).square().sum(2) / 1.5) ** -1.5
 
 
 def test_trial_keeps_the_sources_outside_the_mesh():
@@ -33,19 +42,19 @@ def test_trial_keeps_the_sources_outside_the_mesh():
     p = _push(y, c, 128)
     assert int(p._outside(y).sum()) == 32
     row = torch.arange(32, n, device=y.device)
-    q = -y[row]
-    own = -1. / (1. + (q - y[row]).square().sum(1))
-    cost = p.cost(q, row, own).double()
+    q, alone, cost = -y[row], torch.arange(len(row), device=y.device), torch.zeros((1, len(row)), device=y.device)
+    p.add_cost(y[row].contiguous(), row, (q - y[row])[None].contiguous(), alone, alone.int(), alone.int() + 1, 1., 1., cost)
+    cost = cost[0].double()
     for a in range(0, len(q), 256):
         sl = slice(a, a + 256)
         i = row[sl]
         diff = _kernel(q[sl], y) - _kernel(y[i], y)
         diff[torch.arange(len(i), device=y.device), i] = 0.
-        ref = (diff * (c[i, None].double() + c[None]) / 2.).sum(1)
+        ref = n / p.Z * c[i].double() * (diff * c.double()).sum(1)
         assert float((cost[sl] - ref).norm()) < 0.005 * float(ref.norm())
 
 
-def test_piece_drops_each_moving_partner_at_its_own_charge():
+def test_piece_drops_each_moving_partner_at_its_own_weight():
     n, group = 4053, 17
     g = torch.Generator(device="cuda").manual_seed(236)
     y = (torch.rand(n, 2, device="cuda", generator=g) - 0.5) * 185.
@@ -67,7 +76,7 @@ def test_piece_drops_each_moving_partner_at_its_own_charge():
     for j in range(0, n, 256):
         sl = slice(j, j+256)
         keep = piece[sl, None] != piece[None]
-        weight = (c[row[sl], None].double() + c[row][None]) / 2.
+        weight = n / p.Z * c[row[sl], None].double() * c[row].double()
         old = _kernel(a[sl], a)
         for t, shift in enumerate(delta):
             new = _kernel(a[sl] + shift[piece[sl]], a)
@@ -128,11 +137,17 @@ def test_sparse_edge_round_trip():
     graph = SharedNeighborGraph(ids.clone(), d, 4).symmetrise()
     y = torch.randn(n, 2, device=dev, generator=torch.Generator(device=dev).manual_seed(9))
     f, m = graph.attract(y, torch.empty_like(y)), graph.row_mass()
+    share = graph.among(y, 0.25, torch.empty_like(y))
+    own, others = y.double(), y[ids[:, :4].long()].double()                                   # a row and its k_local = 4 nearest
+    usual = 1.25 * others.var(1).sum(1)                                                       # how far one of them would be from the mean of four others
+    keep = (0.25 + 0.75 * (1.0 - usual / (own - others.mean(1)).square().sum(1)).clamp_min(0.0))[:, None]
+    assert float((share - (keep * own + (1.0 - keep) * (own + others.sum(1)) / 5.0)).abs().max()) < 2e-6
     edges.compress(graph)
     for j in range(k):
         assert torch.equal(edges.select(graph, row.int(), torch.full_like(row, j)), ids[:, j])
     assert torch.equal(m, graph.row_mass())
     assert torch.equal(f, graph.attract(y, torch.empty_like(y)))
+    assert torch.equal(share, graph.among(y, 0.25, torch.empty_like(y)))
 
 
 @pytest.mark.parametrize("offset", [2.**23 + 1., -(2.**23 + 2.)])
@@ -152,5 +167,5 @@ def test_narrow_mesh_keeps_the_spline_halo(offset):
     push(y, count=True, keep=True)
     q = _kernel(y, y)
     q.fill_diagonal_(0.)
-    torch.testing.assert_close(push.here[0].double(), q.sum(1), rtol=1.e-4, atol=1.e-4)
-    torch.testing.assert_close(push.held.double(), q.square().sum(1), rtol=1.e-4, atol=1.e-4)
+    torch.testing.assert_close(push.pot.double(), q.sum(1), rtol=1.e-4, atol=1.e-4)
+    torch.testing.assert_close(push.held.double(), (q * q ** (2 / 3)).sum(1), rtol=1.e-4, atol=1.e-4)

@@ -44,9 +44,12 @@ _HELD_BACK_BLOCKS = frozenset({
 })
 _HELD_BACK_PREFIXES = ("rheon_", "X_rheon_")
 _MAX_I32 = (1 << 31) - 1
+_DEFLATE_MAX_RATIO = 1032  # Exact RFC-1951 theoretical maximum deflate compression ratio (258 B / 2 bits).
 
 
-def _clean_meta(raw_meta: dict[str, Any]) -> dict[str, Any]:
+def _clean_meta(raw_meta: Any) -> dict[str, Any]:
+    if not isinstance(raw_meta, dict):
+        return {}
     out = dict(raw_meta)
     if isinstance(out.get("flow"), dict):
         out.pop("flow", None)
@@ -92,9 +95,22 @@ def _has_zstd() -> bool:
         return False
 
 
+def _check_unpacked_bound(codec: int, packed_size: int, raw_size: int, label: str = "block") -> None:
+    if packed_size < 0 or raw_size < 0:
+        raise PbxError(f"Negative {label} size (packed={packed_size}, raw={raw_size})")
+    if codec == CODEC_NONE and raw_size != packed_size:
+        raise PbxError(f"Uncompressed {label} length mismatch (packed={packed_size} != raw={raw_size})")
+    if codec == CODEC_DEFLATE and (
+        (packed_size == 0 and raw_size > 0) or raw_size > _DEFLATE_MAX_RATIO * packed_size
+    ):
+        raise PbxError(
+            f"Declared deflate-raw {label} size {raw_size} exceeds RFC-1951 bound "
+            f"{_DEFLATE_MAX_RATIO} * {packed_size}"
+        )
+
+
 def _decompress(data: bytes, codec: int, raw_size: int) -> bytes:
-    if raw_size < 0:
-        raise PbxError(f"Negative unpacked block size {raw_size}")
+    _check_unpacked_bound(codec, len(data), raw_size, "block")
     if codec == CODEC_NONE:
         out = bytes(data)
     elif codec == CODEC_DEFLATE:
@@ -320,6 +336,7 @@ class PbxReader:
                 raise PbxError(f"Invalid PBX offsets: data_offset={self.data_offset}, file_length={self.file_length}")
             if self._source.size is not None and self._source.size < self.file_length:
                 raise PbxError(f"Truncated PBX file: actual {self._source.size} bytes < header file_length {self.file_length}")
+            _check_unpacked_bound(CODEC_DEFLATE, dir_length, dir_raw, "directory")
             packed = self._fetch(dir_offset, dir_length)
             if (zlib.crc32(packed) & 0xFFFFFFFF) != dir_crc:
                 raise PbxError("PBX directory CRC-32 mismatch")
@@ -380,6 +397,7 @@ class PbxReader:
 
     def _read_block(self, name: str) -> dict[str, Any]:
         b = self.blocks[name]
+        _check_unpacked_bound(int(b["codec"]), int(b["size"]), int(b["raw"]), f"block {name!r}")
         packed = self._fetch_data(int(b["offset"]), int(b["size"]))
         if (zlib.crc32(packed) & 0xFFFFFFFF) != int(b["crc"]):
             raise PbxError(f"CRC-32 mismatch on block {name!r}")
@@ -416,6 +434,8 @@ class PbxReader:
 
     @staticmethod
     def _validate_cat_codes(arr: np.ndarray, cats: list[Any], name: str) -> None:
+        if not np.issubdtype(arr.dtype, np.integer):
+            raise PbxError(f"{name}: category codes must have integer dtype, got {arr.dtype}")
         if arr.size == 0:
             return
         if not cats:
@@ -435,6 +455,10 @@ class PbxReader:
         n_chunks = len(starts) - 1
         if expected_rows > 0 and n_chunks < 1:
             raise PbxError(f"Malformed {label} starts table: no chunks for {expected_rows} rows")
+        width = int(t.get("index_width", 0))
+        if width not in (2, 4):
+            raise PbxError(f"Unsupported {label} index_width {width}")
+        codec = int(t.get("codec", -1))
         for key in ("offset", "size", "raw", "values", "crc"):
             col = t.get(key)
             if not isinstance(col, list) or len(col) != n_chunks:
@@ -444,9 +468,15 @@ class PbxReader:
             a, b = int(starts[i]), int(starts[i + 1])
             if a < 0 or b < a or b > expected_rows:
                 raise PbxError(f"Non-monotonic or out-of-bounds {label} chunk {i}: {a}..{b}")
-            nv = int(t["values"][i])
+            sz_i, raw_i, nv = int(t["size"][i]), int(t["raw"][i]), int(t["values"][i])
+            _check_unpacked_bound(codec, sz_i, raw_i, f"{label} chunk {i}")
             if nv < 0:
                 raise PbxError(f"Negative nnz {nv} in {label} chunk {i}")
+            if (b - a) * 4 + nv * (width + 1) > raw_i:
+                raise PbxError(
+                    f"Declared nnz {nv} in {label} chunk {i} exceeds raw shard size {raw_i} "
+                    f"(minimum {(b - a) * 4 + nv * (width + 1)} bytes)"
+                )
             total_nnz += nv
         return [int(s) for s in starts], total_nnz
 
@@ -706,9 +736,7 @@ def _try_panbiota_load(
             feat_src = "counts"
         if not return_metadata:
             return X
-        clean_meta = dict(getattr(pf, "meta", {}))
-        if isinstance(clean_meta.get("flow"), dict):
-            clean_meta.pop("flow", None)
+        clean_meta = _clean_meta(getattr(pf, "meta", {}))
         meta = {
             "source": s,
             "feature_source": feat_src,
@@ -798,6 +826,58 @@ def _try_panbiota_anndata(source: str | os.PathLike[str], *, load_counts: bool =
                     a.uns["pbx"] = _clean_meta(a.uns["pbx"])
                 return a
     return None
+
+
+def _latent_fingerprint(X: np.ndarray, n_cells: int, n_genes: int) -> str:
+    arr = np.ascontiguousarray(X, dtype=np.float32)
+    h = hashlib.sha256()
+    h.update(f"pbx-latent:{int(n_cells)}:{int(n_genes)}:{tuple(int(s) for s in arr.shape)}:".encode("ascii"))
+    h.update(memoryview(arr).cast("B") if arr.size > 0 else b"")
+    return h.hexdigest()
+
+
+def load_pbx_with_provenance(
+    source: str | os.PathLike[str] | PbxReader,
+    *,
+    use_latent: bool = True,
+) -> tuple[Any, dict[str, Any]]:
+    """Load a ``.pbx`` feature matrix alongside lightweight provenance and latent fingerprint."""
+    X, meta = load_pbx(source, use_latent=use_latent, return_metadata=True)
+    feat_src = meta.get("feature_source", "counts")
+    latent_fp = (
+        _latent_fingerprint(X, int(meta.get("n_cells", X.shape[0])), int(meta.get("n_genes", X.shape[1])))
+        if feat_src == "latent"
+        else None
+    )
+    prov = {
+        "feature_source": feat_src,
+        "latent_fingerprint": latent_fp,
+        "n_cells": int(meta.get("n_cells", X.shape[0])),
+        "n_genes": int(meta.get("n_genes", X.shape[1])),
+        "sha256": meta.get("sha256"),
+    }
+    return X, prov
+
+
+def check_pbx_latent_compatibility(model: Any, query_latent_fp: str | None, *, op: str = "transform") -> None:
+    """Refuse projecting an unaligned cross-file ``.pbx`` ``cell/latent`` block onto a fitted model."""
+    if query_latent_fp is None:
+        return
+    ref_fp = getattr(model, "_pbx_latent_fingerprint_", None)
+    if ref_fp is None:
+        raise ValueError(
+            f"Cannot {op}() a .pbx file's per-file cell/latent block onto a model that was not fitted on "
+            "that same .pbx file's cell/latent space: .pbx latent embeddings are fitted independently per "
+            "file and are not aligned across datasets. Call load_pbx(path, use_latent=False), align raw "
+            "counts on shared gene_names, and project into a shared feature space before fitting/transforming."
+        )
+    if ref_fp != query_latent_fp:
+        raise ValueError(
+            f"Cannot {op}() a different .pbx file's per-file cell/latent block onto a model fitted on "
+            "another .pbx file's cell/latent space: .pbx latent embeddings are fitted independently per "
+            "file and are not aligned across files. Call load_pbx(path, use_latent=False), align raw "
+            "counts on shared gene_names, and project both files into a shared representation instead."
+        )
 
 
 def read_pbx(

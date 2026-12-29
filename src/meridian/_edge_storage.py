@@ -12,6 +12,7 @@ import ctypes
 
 from . import _arrays as xp
 
+from ._kernel import flat
 from ._opt_cuda import _launch_ex
 
 
@@ -56,7 +57,7 @@ struct Distant {
 
 _TEAM = 16
 
-_PACK = _VIEWS + r"""
+_PACK = flat(_VIEWS + r"""
 extern "C" __global__ void exceptions(const int* ids, const long long* ptr, uint2* page, int n, int k, long long count) {
     long long p = (long long)blockIdx.x*blockDim.x+threadIdx.x;
     int row = (int)(p/k);
@@ -105,6 +106,31 @@ extern "C" __global__ void extract_columns(const int* slots, const unsigned shor
     selected[at] = edge.id((long long)i*k+columns[at%m], i);
 }
 
+// The mean of a force over a row and the rows nearest to it, the first of
+// its edges. Of its own force the row keeps the part own[0], and more the
+// less it is one of them. x, y, s: sums of the differences and of their
+// squares; d2: how far its force is from the mean of theirs; usual: how far
+// that of one of them would be, from their variance.
+extern "C" __global__ void among(const float2* force, const int* slots, const unsigned short* weights,
+        const uint2* page, const unsigned char* upper, const float* own, float2* out,
+        int n, int k, int near, int begin) {
+    long long i = (long long)blockIdx.x*blockDim.x+threadIdx.x;
+    if (i >= n) return;
+    int row = (int)i+begin;
+    Edges edge = {slots,weights,page,upper};
+    float2 f = force[row];
+    float x = 0.f, y = 0.f, s = 0.f;
+    for (int j=0; j<near; ++j) {
+        float2 g = force[edge.id(i*k+j, row)];
+        float u = g.x-f.x, v = g.y-f.y;
+        x += u; y += v; s += u*u+v*v;
+    }
+    float d2 = (x/near)*(x/near)+(y/near)*(y/near);
+    float usual = near > 1 ? fmaxf(s/near-d2, 0.f)*(near+1)/(near-1) : 0.f;
+    float part = (1.f-own[0])*(d2 > usual ? usual/d2 : 1.f)/(near+1);
+    out[row] = make_float2(f.x+part*x, f.y+part*y);
+}
+
 // Sum each positive row independently; differencing two prefixes can lose
 // small weights and changes with the parallel prefix reduction order.
 extern "C" __global__ void row_mass(const int* slots, const unsigned short* weights,
@@ -146,7 +172,7 @@ template<bool Packed, bool Wide> __device__ __forceinline__ void pull(
         }
         float2 other=Y[j];
         float u=(Packed ? z>>16 : (unsigned)weights[p])*(1.f/65535.f);
-        float dx=y.x-other.x, dy=y.y-other.y, a=u*u/(1.f+dx*dx+dy*dy);
+        float dx=y.x-other.x, dy=y.y-other.y, a=u*u/(1.f+(dx*dx+dy*dy)*FLAT);
         fx+=a*dx; fy+=a*dy;
     }
 }
@@ -175,7 +201,7 @@ extern "C" __global__ void attract(const float2* Y,
     }
     if (!lane) out[row]=make_float2(fx*scale,fy*scale);
 }
-""".replace("ATTR_LANES", str(_TEAM))
+""".replace("ATTR_LANES", str(_TEAM)))
 
 
 def _run(name, arrays, shape, n):
@@ -252,6 +278,16 @@ def attract(graph, Y, out):
         graph.blocks.each(apply)
     else:
         pull(0, graph.N, edges(graph))
+    return out
+
+
+def among(graph, force, own, out):
+    def mean(begin, count, arrays):
+        _run(b"among", (force, *arrays, own, out), (count, graph.k, graph.near, begin), count)
+    if hasattr(graph, "blocks"):
+        graph.blocks.each(lambda begin, count, buffers: mean(begin, count, (buffers[0], buffers[1], None, None)))
+    else:
+        mean(0, graph.N, outgoing(graph))
     return out
 
 

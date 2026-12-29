@@ -1,9 +1,9 @@
 """Apply a fixed matrix of soft patch memberships in both directions.
 
 The row lists and their transpose point into the same weights. A patch
-collects moments, force averages and potential sums from the same sorted
-batches throughout the optimization. Each batch reduces in double, with
-one cross-warp addition per column rather than one for every membership.
+collects moments and potential sums from the same sorted batches throughout
+the optimization. Each batch reduces in double, with one cross-warp addition
+per column rather than one for every membership.
 """
 from __future__ import annotations
 
@@ -17,22 +17,21 @@ _SRC = r"""
 constexpr int THREADS=256;
 constexpr int PIECE=BLOCK_SIZE;
 using Slot = SLOT_TYPE;
-extern "C" __global__ void from_patches(const float* const patch,const int* const ix,const float* const B,float* out,
-        const float* slots,int n,int k,int d,float w1,float w2){
-    if(slots){ w1=slots[0];w2=slots[1]; }
+// The weight of a row, in place of the last one: half of the way to where it is pushed as its patches say if all the
+// reach of the kernel were filled (see PatchBalance). load: the push on it now; count: the rows that it holds.
+extern "C" __global__ void weigh(const float* __restrict__ patch,const int* __restrict__ ix,const float* __restrict__ B,
+        const float* __restrict__ load,const float* __restrict__ count,float* __restrict__ weight,int n,int k,float even){
     long long i=(long long)blockIdx.x*blockDim.x+threadIdx.x;
     if(i>=n)return;
-    for(int j=0;j<d;++j){
-        float x=0.f;
-        for(int b=0;b<k;++b)x+=B[i*k+b]*patch[(long long)ix[i*k+b]*d+j];
-        if(w1==0.f)out[i*d+j]=w2*x;else out[i*d+j]=w1*out[i*d+j]+w2*x;
-    }
+    float x=0.f;
+    for(int b=0;b<k;++b)x+=B[i*k+b]*patch[ix[i*k+b]];
+    weight[i]=expf(x)*weight[i]*sqrtf(even*fmaxf(count[i],1e-30f)/fmaxf(load[i],1e-30f));
 }
 
-template<int WHAT> __device__ __forceinline__ void to_patches(const float* __restrict__ x,const float* __restrict__ B,
+template<bool MOMENTS> __device__ __forceinline__ void to_patches(const float* __restrict__ x,const float* __restrict__ B,
         const Slot* __restrict__ slots,const long long* __restrict__ ends,const int2* __restrict__ batches,
         double* __restrict__ out,int k){
-    constexpr int N=WHAT==0?4:(WHAT==1?2:1);
+    constexpr int N=MOMENTS?4:1;
     const int2 job=batches[blockIdx.x];
     const int lane=threadIdx.x%32;
     const long long begin=ends[job.x]+(long long)job.y*PIECE;
@@ -44,12 +43,10 @@ template<int WHAT> __device__ __forceinline__ void to_patches(const float* __res
         if(t<limit){
             Slot addr=slots[t]; long long row=addr/k;
             float w=B[addr];
-            if(WHAT==2)v[0]+=(double)__fmul_rn(x[row],w);
-            else {
+            if(MOMENTS){
                 float2 z=((const float2*)x)[row];
-                v[0]+=(double)w*z.x;v[1]+=(double)w*z.y;
-                if(WHAT==0){v[2]+=(double)w*((double)z.x*z.x+(double)z.y*z.y);v[3]+=w;}
-            }
+                v[0]+=(double)w*z.x;v[1]+=(double)w*z.y;v[2]+=(double)w*((double)z.x*z.x+(double)z.y*z.y);v[3]+=w;
+            }else v[0]+=(double)__fmul_rn(x[row],w);
         }
     }
     #pragma unroll
@@ -61,10 +58,9 @@ template<int WHAT> __device__ __forceinline__ void to_patches(const float* __res
     }
 }
 extern "C" __global__ void project(const float* x,const float* B,const Slot* slots,const long long* ends,
-                                const int2* batches,double* out,int k,int mode) {
-    if(mode==0)to_patches<0>(x,B,slots,ends,batches,out,k);
-    if(mode==1)to_patches<1>(x,B,slots,ends,batches,out,k);
-    if(mode==2)to_patches<2>(x,B,slots,ends,batches,out,k);
+                                const int2* batches,double* out,int k,int moments) {
+    if(moments)to_patches<true>(x,B,slots,ends,batches,out,k);
+    else to_patches<false>(x,B,slots,ends,batches,out,k);
 }
 """
 
@@ -86,15 +82,15 @@ class Projection:
         offset = xp.arange(len(patch), device=idx.device) - (spans.cumsum(0)-spans)[patch]
         self.jobs = xp.stack((patch, offset), 1).int().contiguous()
 
-    def _reduce(self, values, mode):
-        out = xp.zeros((self.patch_count, (4, 2, 1)[mode]), device=values.device, dtype=xp.float64)
+    def _reduce(self, values, moments):
+        out = xp.zeros((self.patch_count, 4 if moments else 1), device=values.device, dtype=xp.float64)
         tensors = values.contiguous(), self.B, self.slots, self.ends, self.jobs, out
-        if not _launch_ex(self.source, b"project", tensors, (self.k, mode), len(self.jobs), 256):
+        if not _launch_ex(self.source, b"project", tensors, (self.k, int(moments)), len(self.jobs), 256):
             raise RuntimeError("CUDA kernel launch failed")
         return out
 
     def locate(self, Y, inv_mass, z, var):
-        moments = self._reduce(Y, 0)
+        moments = self._reduce(Y, True)
         args = moments, inv_mass, z, var
         if xp.native():
             from ._native.commands import emit
@@ -102,16 +98,13 @@ class Projection:
         else:
             _center(*args)
 
-    def average(self, Y, inv_mass, out):
-        out.copy_(self._reduce(Y, 1) * inv_mass[:, None])
-
     def total(self, x):
-        return self._reduce(x, 2)[:, 0]
+        return self._reduce(x, False)[:, 0]
 
-    def spread(self, patch, out, kept, share, slots=None):
-        tensors = patch.contiguous(), self.idx, self.B, out, slots
-        args = len(out), self.k, patch.numel() // self.patch_count, float(kept), float(share)
-        if not _launch_ex(self.source, b"from_patches", tensors, args, (len(out)+255)//256, 256):
+    def weigh(self, patch, load, count, weight, even):
+        """The weight of every row (see `PatchBalance`)."""
+        tensors = patch, self.idx, self.B, load, count, weight
+        if not _launch_ex(self.source, b"weigh", tensors, (len(weight), self.k, even), (len(weight) + 255) // 256, 256):
             raise RuntimeError("CUDA kernel launch failed")
 
 

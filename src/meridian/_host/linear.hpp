@@ -149,10 +149,11 @@ MERIDIAN_MULTIVERSION static bool eigensystem(const double* a, int n, double* d,
             double g=(d[l+1]-d[l])/(2*e[l]), r=std::hypot(g,1.);
             g=d[m]-d[l]+e[l]/(g+(g>=0?r:-r));
             double s=1,c=1,p=0;
+            bool split=false; // r is written again below, and can be 0 at the end of a complete sweep as well
             for(int i=m-1;i>=l;i--) {
                 double f=s*e[i], b=c*e[i];
                 r=std::hypot(f,g); e[i+1]=r;
-                if(r==0) { d[i+1]-=p; e[m]=0; break; }
+                if(r==0) { d[i+1]-=p; e[m]=0; split=true; break; }
                 s=f/r; c=g/r; g=d[i+1]-p;
                 r=(d[i]-g)*s+2*c*b; p=s*r; d[i+1]=g+p; g=c*r-b;
                 if(vectors) {
@@ -163,7 +164,7 @@ MERIDIAN_MULTIVERSION static bool eigensystem(const double* a, int n, double* d,
                     }
                 }
             }
-            if(r==0) continue;
+            if(split) continue;
             d[l]-=p; e[l]=g; e[m]=0;
         }
     }

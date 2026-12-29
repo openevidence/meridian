@@ -67,15 +67,21 @@ static void collect(const Call& a) {
         total[ids[p]]+=b[p]*x[i];
     }
 }
-static void spread(const Call& a) {
+// The weight of a row, in place of the last one: half of the way to where it
+// is pushed as its patches say if all the reach of the kernel were filled
+// (see PatchBalance).
+static void weigh(const Call& a) {
     int n=a[0].rows(),k=a[0].cols(),m=a[2].rows();
-    auto ids=a[0].mat<I>(n,k); auto b=a[1].mat<float>(n,k),x=a[2].read<float>(m);
-    auto out=a[3].write<float>(n);
+    auto ids=a[0].mat<I>(n,k); auto b=a[1].mat<float>(n,k),x=a[2].read<float>(m),load=a[3].read<float>(n),count=a[4].read<float>(n);
+    auto weight=a[5].write<float>(n); const float even=a.f(0);
     for(I i=0;i<I(n)*k;i++) require(ids[i]>=0 && ids[i]<m);
     #pragma omp parallel for num_threads(a.threads) schedule(static)
-    for(int i=0;i<n;i++) out[i]=contiguous_sum<float>(k,[&](int j) {
-        I p=I(i)*k+j;return b[p]*x[ids[p]];
-    });
+    for(int i=0;i<n;i++) {
+        const float mean=contiguous_sum<float>(k,[&](int j) {
+            I p=I(i)*k+j;return b[p]*x[ids[p]];
+        });
+        weight[i]*=std::exp(mean)*std::sqrt(even*max(count[i],1e-30f)/max(load[i],1e-30f));
+    }
 }
 
 static bool bounds(const Call& a) {
@@ -103,7 +109,7 @@ static bool execute(Name name,const Call& a) {
     } else if(name=="exterior") exterior(a);
     else if(name=="scale_centered") center_scale(a);
     else if(name=="collect_potential") collect(a);
-    else if(name=="spread_potential") spread(a);
+    else if(name=="weigh") weigh(a);
     else return false;
     return true;
 }

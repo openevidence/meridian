@@ -1,9 +1,10 @@
-"""Cauchy repulsion between all pairs of a 2-D map, resolved at every map size.
+"""The push between all pairs of a 2-D map, resolved at every map size: K = (1 + d^2 / a)^-a, a = 3 / 2 (see `_kernel`).
 
-On CUDA, uses the two-grid C^5 compact-support split with 8th-order Padé centered differentiation,
-warp-segmented spline deposit, and Parseval multi-scale wide-field aggregation. On CPU, runs the
-Gaussian-split and exact no-mesh Numba kernels in `_kernels_cpu` with full out-of-mesh fringe and
-per-partner charge accounting.
+Rows i and j push each other with u_i u_j K_ij. The weights u balance the map: the rows of every patch are pushed as much as their neighbours hold them (see `PatchBalance`).
+
+A Fourier mesh carries the open part of K, direct pairs the rest: within the range of the direct pairs the open part is the Taylor polynomial of K at its edge, so that five derivatives agree there. On
+CUDA two grids are used, with 8th-order Padé centred differentiation, warp-segmented spline deposit and a single Parseval pass for all wide scales; on the CPU one grid with cubic splines, or all pairs.
+Rows outside the mesh are summed pair by pair.
 """
 from __future__ import annotations
 
@@ -12,11 +13,12 @@ import struct
 
 from . import _arrays as xp
 
+from ._kernel import A, flat, smooth
 from ._opt_cuda import _launch_ex
 
-_S = 1.25            # width of the CPU Gaussian split, in mesh spacings
 _CUT_CPU = 4.0       # range of CPU direct pairs, in mesh spacings
-_CUT = 6.0           # range of CUDA C^5 direct pairs, in mesh spacings
+_CUT = 6.0           # range of CUDA direct pairs, in mesh spacings
+_RESOLVED = math.sqrt(A) / _CUT      # widest spacing at which the CUDA mesh needs no direct pairs
 _H_RESOLVED = 0.3
 _MARGIN = 0.14
 _MAX_MESH = 4096
@@ -70,24 +72,32 @@ extern "C" __global__ void extent(const float2* y, const double* bounds,
     }
 }
 
-// Round each product before adding the charged force. Fuse storage, not
-// multiply-adds; use exactly the same operation order as the array formula.
-extern "C" __global__ void local_fields(const unsigned char* out, float* pot,
-        float* held, const float* charge, float* pot_c, float2* grad,
-        const float2* grad_c, const float* box, int n, float rate) {
-    float self=box[8];
-    long long i=(long long)blockIdx.x*blockDim.x+threadIdx.x;
-    if(i>=n)return;
-    if(held && held[i]<0)held[i]=0;
-    pot[i]-=out[i]?0.f:self;
-    if(charge){
-        float c=charge[i];
-        if(pot_c)pot_c[i]-=__fmul_rn(out[i]?0.f:c,self);
-        if(grad_c){
-            float2 a=grad[i],b=grad_c[i];
-            grad[i]=make_float2((__fmul_rn(c,a.x)+b.x)*rate,(__fmul_rn(c,a.y)+b.y)*rate);
-        }
-    }
+// The weight of all rows on the mesh.
+extern "C" __global__ void weigh(const unsigned char* out, const float* weight, double* sum, int n) {
+    __shared__ double part[256];
+    const int t = threadIdx.x;
+    const long long i = (long long)blockIdx.x * 256 + t;
+    part[t] = i < n && !out[i] ? (weight ? (double)weight[i] : 1.) : 0.;
+    __syncthreads();
+    for (int w = 128; w > 0; w >>= 1) { if (t < w) part[t] += part[t + w]; __syncthreads(); }
+    if (!t) atomicAdd(sum, part[0]);
+}
+// The field is complete but for the row itself. The potential of a lone row can be less than what a Fourier plane rounds: it is never less than what all rows on the
+// mesh give from the far corner of its window. load: the push that a row takes part in, its weight times its potential.
+extern "C" __global__ void local_fields(const unsigned char* out, float* pot, float* held, const float* weight, float* load,
+        const double* sum, const float* box, int n) {
+    const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    if (held) held[i] = fmaxf(held[i] - (out[i] ? 0.f : box[9]), 0.f);
+    const float w = weight ? weight[i] : 1.f;
+    if (!out[i]) pot[i] = fmaxf(pot[i] - w * box[8], (float)((*sum - w) * box[10]));
+    load[i] = w * pot[i];
+}
+extern "C" __global__ void share_force(float2* grad, const float* weight, const double* total, int n) {
+    const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float f = (weight ? weight[i] : 1.f) * (float)(2. / *total);
+    grad[i].x *= f; grad[i].y *= f;
 }
 """
 
@@ -114,20 +124,28 @@ def _extent(y, limits):
     return ext, mask, far
 
 
-_SRC = r"""
+_SRC = flat(r"""
 // Subtract a common float32 origin first. This keeps a narrow cloud at
 // a large offset from losing all of its low-order cell coordinates.
 __device__ __forceinline__ float local(float x, const float* box, int axis) {
     return (x - box[axis + 3]) - box[axis];
 }
-// F(s) is the open part at one resolution. The formula inside T is
-// the Taylor polynomial of 1/s at T; use its derivative, not subtraction
-// of two numbers of order one at the center of a very wide map.
+// K = s^-3/2 (x) and the share 1 / s of it that is held (y), s = 1 + d^2 / a.
+__device__ __forceinline__ float2 cauchy(float s) {
+    const float r = rsqrtf(s), q = r*r;
+    return make_float2(r*q, q);
+}
+// The Taylor polynomials of s^-3/2 and s^-5/2 at T, over their values there, w = 1 - s / T. The second is the derivative of the first, not a difference of two numbers
+// of order one at the centre of a very wide map.
+__device__ __forceinline__ float taylor1(float w) { return 1.f+w*(1.5f+w*(1.875f+w*(2.1875f+w*(2.4609375f+w*2.70703125f)))); }
+__device__ __forceinline__ float taylor2(float w) { return 1.f+w*(2.5f+w*(4.375f+w*(6.5625f+w*9.0234375f))); }
+// The open part at one resolution, inv = 1 / T: of K (1), and of the rows held (2).
 template<int Order> __device__ __forceinline__ float smooth(float s, float inv) {
-    float w = 1.f - s*inv;
-    if (w <= 0.f) { float q=1.f/s; return Order==1 ? q : q*q; }
-    if (Order==1) return inv*(1.f+w*(1.f+w*(1.f+w*(1.f+w*(1.f+w)))));
-    return inv*inv*(1.f+w*(2.f+w*(3.f+w*(4.f+w*5.f))));
+    const float w = 1.f - s*inv;
+    const bool beyond = w <= 0.f;
+    const float2 k = cauchy(beyond ? s : 1.f/inv);
+    if (Order==1) return beyond ? k.x : k.x*taylor1(w);
+    return k.x*k.y*(beyond ? 1.f : taylor2(w));
 }
 template<int K> __device__ __forceinline__ float band(float s, float inv, float coarse) {
     return smooth<K>(s,inv) - (coarse ? smooth<K>(s,coarse) : 0.f);
@@ -146,15 +164,13 @@ extern "C" __global__ void spectrum(const float2* freq,const float* weight, floa
     long long p=(long long)blockIdx.x*blockDim.x+threadIdx.x;
     if(p<(long long)n*(n/2+1))out[p]=freq[p].x*weight[p/w]*weight[p%w];
 }
-extern "C" __global__ void condition(float2* freq, const float* kernel, const float* q,
-        const float* extra, float2* target, int n) {
+extern "C" __global__ void condition(float2* freq, const float* kernel, const float* q, int n) {
     int w=n;
     long long p=(long long)blockIdx.x*blockDim.x+threadIdx.x;
     if(p<(long long)n*(n/2+1)) {
         float v=kernel[p];
         if(q)v*=q[p/w]*q[p%w];
         float2 z=freq[p];freq[p]=make_float2(z.x*v,z.y*v);
-        if(extra) target[p]=make_float2(z.x*extra[p], z.y*extra[p]);
     }
 }
 __device__ __forceinline__ void spline(const float f, float* w) {
@@ -165,11 +181,11 @@ __device__ __forceinline__ void spline(const float f, float* w) {
     w[3] = f3 * (1.f / 6.f);
 }
 // is_far marks the rows left out of the mesh; the box is chosen so that all others lie at least two spacings inside it.
-// charge may be null: then every row counts 1.
-extern "C" __global__ void spread(const float2* __restrict__ Y, const unsigned char* __restrict__ is_far, const float* __restrict__ box, const float* __restrict__ charge, float* __restrict__ rho, const int N, const int stride) {
+// weight may be null: then every row counts 1.
+extern "C" __global__ void spread(const float2* __restrict__ Y, const unsigned char* __restrict__ is_far, const float* __restrict__ box, const float* __restrict__ weight, float* __restrict__ rho, const int N, const int stride) {
     const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= N || is_far[i]) return;
-    const float ih = 1.f / box[2], u = local(Y[i].x,box,0) * ih, v = local(Y[i].y,box,1) * ih, c = charge ? charge[i] : 1.f;
+    const float ih = 1.f / box[2], u = local(Y[i].x,box,0) * ih, v = local(Y[i].y,box,1) * ih, c = weight ? weight[i] : 1.f;
     const int ix = (int)u, iy = (int)v;
     float wx[4], wy[4];
     spline(u - ix, wx); spline(v - iy, wy);
@@ -181,7 +197,7 @@ extern "C" __global__ void spread(const float2* __restrict__ Y, const unsigned c
 // The same sorted cell strips serve short-range forces and the
 // mesh. Fold consecutive particles at the same lattice origin into
 // one atomic update per spline site. A run need not fit in one warp.
-extern "C" __global__ void deposit(const float2* S, const float* box, const float* charge,
+extern "C" __global__ void deposit(const float2* S, const float* box, const float* weight,
         const int* stop, float* rho, int stride) {
     long long i=(long long)blockIdx.x*blockDim.x+threadIdx.x;
     const unsigned all = 0xffffffffu;
@@ -193,7 +209,7 @@ extern "C" __global__ void deposit(const float2* S, const float* box, const floa
     int x=(int)u, b=(int)v;
     float wx[4], wy[4];
     spline(u-x,wx); spline(v-b,wy);
-    float c=charge && ok ? charge[i] : 1.f;
+    float c=weight && ok ? weight[i] : 1.f;
     long long at=ok ? (long long)(x-1)*stride+(b-1) : -1;
     long long next=__shfl_down_sync(all,at,1);
     unsigned tails=__ballot_sync(all,at!=next || lane==31);
@@ -257,8 +273,7 @@ extern "C" __global__ void compact(const float2* Y,const unsigned char* out,cons
     float2 a=add?grad[i]:make_float2(0.f,0.f);
     grad[i]=make_float2(a.x+g*ih,a.y+h*ih);pot[i]=(add?pot[i]:0.f)+p;
 }
-extern "C" __global__ void gather_value(const float2* __restrict__ Y, const unsigned char* __restrict__ is_far, const float* __restrict__ box, const float* __restrict__ phi, float* __restrict__ out, const int N, const int stride, int held, int add) {
-    float self=(held && !add) ? box[9] : 0.f;
+extern "C" __global__ void gather_value(const float2* __restrict__ Y, const unsigned char* __restrict__ is_far, const float* __restrict__ box, const float* __restrict__ phi, float* __restrict__ out, const int N, const int stride, int add) {
     const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= N) return;
     if (is_far[i]) { out[i] = 0.f; return; }
@@ -270,7 +285,7 @@ extern "C" __global__ void gather_value(const float2* __restrict__ Y, const unsi
         const float* row = phi + (long long)(ix - 1 + a) * stride + iy - 1;
         for (int b = 0; b < 4; ++b) p += wx[a] * wy[b] * row[b];
     }
-    out[i] = (add ? out[i] : 0.f) + (p - self);
+    out[i] = (add ? out[i] : 0.f) + p;
 }
 __device__ __forceinline__ int cell_of(const float y, const float inv, const int nc) { return min(max((int)(y * inv), 0), nc - 1); }
 extern "C" __global__ void count_cells(const float2* __restrict__ Y, const unsigned char* __restrict__ is_far, const float* __restrict__ box, int* __restrict__ count, int* __restrict__ slot, int* __restrict__ cell, const int N, const int nc, const float cut) {
@@ -281,13 +296,13 @@ extern "C" __global__ void count_cells(const float2* __restrict__ Y, const unsig
     cell[i] = c; slot[i] = atomicAdd(&count[c], 1);
 }
 extern "C" __global__ void sort_cells(const float2* __restrict__ Y, const int* __restrict__ cell,
-        const int* __restrict__ slot, const int* __restrict__ end, const float* __restrict__ charge,
-        float2* __restrict__ S, int* __restrict__ row, float* __restrict__ sorted_charge, int N) {
+        const int* __restrict__ slot, const int* __restrict__ end, const float* __restrict__ weight,
+        float2* __restrict__ S, int* __restrict__ row, float* __restrict__ sorted_weight, int N) {
     const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= N) return;
     const int c = cell[i], p = (c ? end[c - 1] : 0) + slot[i];
     S[p] = Y[i]; row[p] = (int)i;
-    if (charge) sorted_charge[p] = charge[i];
+    if (weight) sorted_weight[p] = weight[i];
 }
 
 // Match each bin to one lattice square so that spread contributions
@@ -307,9 +322,9 @@ struct Disk {
         // the grid diameter covers both points' rounded shifts and
         // division, the fast reciprocal, the cutoff and residual squares.
         guard = 16.f*0x1p-23f*(size + 1);
-        // s=1+r^2 rather than r^2: the direct support is no larger than
-        // the cell width. The guard affects work only.
-        radius = PARTS*__fsqrt_rn(fmaxf(0.f,(1.f+8.f*0x1p-23f)-inv*inv))+guard;
+        // s=1+r^2/a rather than r^2/a: the direct support is no larger
+        // than the cell width. The guard affects work only.
+        radius = PARTS*__fsqrt_rn(fmaxf(0.f,(1.f+8.f*0x1p-23f)-TAIL*inv*inv))+guard;
         begin = max((int)(u-radius),max(0,(cx-1)*PARTS));
         limit = min((int)(u+radius)+1,min(size,(cx+2)*PARTS));
         left = max(0,(cy-1)*PARTS);
@@ -324,20 +339,27 @@ struct Disk {
     }
 };
 
-template<bool C, int W> __device__ __forceinline__ void accumulate(
+template<int W> __device__ __forceinline__ void accumulate(
         const float2* __restrict__ S, const int* __restrict__ end, const int* __restrict__ row, const float* __restrict__ box,
-        float2* __restrict__ grad, float* __restrict__ pot, float* __restrict__ held, const float* __restrict__ charge,
-        float* __restrict__ pot_c, int nc, float cut, float unused) {
+        float2* __restrict__ grad, float* __restrict__ pot, float* __restrict__ held, const float* __restrict__ weight, int nc, float cut) {
     const int lane = threadIdx.x%W;
     const long long p = ((long long)blockIdx.x*blockDim.x+threadIdx.x)/W;
     const int bound = end[nc*PARTS*nc*PARTS-1];
     const unsigned mask = __ballot_sync(0xffffffffu,p<bound);
     if (p>=bound) return;
     const float2 a = S[p];
-    const float h=box[2], rc=cut*h, rc2=rc*rc, ci=C ? charge[p] : 0.f;
-    float invT=1.f/rc2;
+    const float rc=cut*box[2], T=rc*rc*FLAT, invT=1.f/T;
+    const float2 edge=cauchy(T);
     Disk disk(a,box,1.f/rc,nc);
-    float fx=0.f, fy=0.f, ph=0.f, phc=0.f, q2=0.f;
+    float fx=0.f, fy=0.f, ph=0.f, q2=0.f;
+    auto pair = [&](int q) {
+        const float dx=a.x-S[q].x, dy=a.y-S[q].y, s=1.f+(dx*dx+dy*dy)*FLAT;
+        const float2 k=cauchy(s);
+        const float w=1.f-s*invT, u=weight ? weight[q] : 1.f;
+        const bool in=w>0.f && p!=q;
+        const float e=in ? k.x-edge.x*taylor1(w) : 0.f, g=in ? k.x*k.y-edge.x*invT*taylor2(w) : 0.f, f=u*g;
+        ph+=u*e; q2+=g; fx+=f*dx; fy+=f*dy;
+    };
     for(int x=disk.begin; x<disk.limit; ++x) {
         int2 span=disk.strip(x,end);
         int j=span.x+lane;
@@ -345,53 +367,30 @@ template<bool C, int W> __device__ __forceinline__ void accumulate(
         #pragma unroll 1
         for(; j+7*W<span.y; j+=8*W) {
             #pragma unroll
-            for(int b=0;b<8;++b) {
-                int q=j+b*W;
-                float dx=a.x-S[q].x, dy=a.y-S[q].y, rr=dx*dx+dy*dy, t=1.f+rr, iv=1.f/t;
-                float w=(p!=q ? fmaxf(0.f,(rc2-t)*invT) : 0.f),w2=w*w,u=w2*w2*w*iv;
-                float e=u*w;
-                float c=C ? charge[q] : 1.f, g=u*(iv+5.f*invT), f=C ? (ci+c)*g : g;
-                ph+=e; q2+=g; fx+=f*dx; fy+=f*dy;
-                if(C && pot_c) phc+=c*e;
-            }
+            for(int b=0;b<8;++b) pair(j+b*W);
         }
         #pragma unroll 2
-        for(int q=j;q<span.y;q+=W) {
-            float dx=a.x-S[q].x, dy=a.y-S[q].y, rr=dx*dx+dy*dy, t=1.f+rr, iv=1.f/t;
-            float w=(p!=q ? fmaxf(0.f,(rc2-t)*invT) : 0.f),w2=w*w,u=w2*w2*w*iv;
-                float e=u*w;
-            float c=C ? charge[q] : 1.f, g=u*(iv+5.f*invT), f=C ? (ci+c)*g : g;
-            ph+=e; q2+=g; fx+=f*dx; fy+=f*dy;
-            if(C && pot_c) phc+=c*e;
-        }
+        for(int q=j;q<span.y;q+=W) pair(q);
     }
     #pragma unroll
     for(int t=W/2;t;t/=2) {
         fx+=__shfl_xor_sync(mask,fx,t,W); fy+=__shfl_xor_sync(mask,fy,t,W);
         ph+=__shfl_xor_sync(mask,ph,t,W); q2+=__shfl_xor_sync(mask,q2,t,W);
-        if(C) phc+=__shfl_xor_sync(mask,phc,t,W);
     }
     if (!lane) {
         int i=row[p];
         pot[i]+=ph;
         if(held) held[i]+=q2;
         grad[i].x-=2.f*fx; grad[i].y-=2.f*fy;
-        if(C && pot_c) pot_c[i]+=phc;
     }
 }
-
 extern "C" __global__ void near_pairs(const float2* S, const int* end, const int* row, const float* box,
-        float2* grad, float* pot, float* held, const float* charge, float2* grad_c, float* pot_c,
-        int nc, float cut, float unused) {
-    // charge_i*grad_i + grad_c_i has a common factor (charge_i + charge_j)
-    // for each pair. Add that one force to the second buffer, leaving the
-    // mesh (and any outer rows) to the usual combination on return.
-    if(charge) accumulate<true,LANES>(S,end,row,box,grad_c,pot,held,charge,pot_c,nc,cut,unused);
-    else accumulate<false,LANES>(S,end,row,box,grad,pot,held,nullptr,nullptr,nc,cut,unused);
+        float2* grad, float* pot, float* held, const float* weight, int nc, float cut) {
+    accumulate<LANES>(S,end,row,box,grad,pot,held,weight,nc,cut);
 }
-// A trial needs the same neighbours and the same spline samples for
-// both ordinary and charged potentials. With no short-range pairs each
-// lane owns a spline row. Otherwise a warp also divides the direct sum.
+// The change of the push if a piece of the map stood elsewhere. With no
+// short-range pairs each lane owns a spline row; otherwise a warp also
+// divides the direct sum.
 template<int W> __device__ __forceinline__ float rollup(float x, unsigned mask) {
     #pragma unroll
     for (int j=W/2; j>0; j/=2) x+=__shfl_xor_sync(mask,x,j,W);
@@ -399,7 +398,7 @@ template<int W> __device__ __forceinline__ float rollup(float x, unsigned mask) 
 }
 
 template<int W> __device__ __forceinline__ void sample(float2 q, const float* box, int stride,
-        const float* phi,const float* phi_c, int lane, float& value, float& charged) {
+        const float* phi, int lane, float& value) {
     float ih=1.f/box[2],u=local(q.x,box,0)*ih,v=local(q.y,box,1)*ih;
     int ix=(int)u,iy=(int)v;
     float wx[4], wy[4];
@@ -407,125 +406,94 @@ template<int W> __device__ __forceinline__ void sample(float2 q, const float* bo
     #pragma unroll
     for (int b=lane;b<16;b+=W){
         long long j=(long long)(ix-1+b/4)*stride + iy-1+b%4;
-        float w=wx[b/4]*wy[b%4];
-        value+=w*phi[j];
-        if(phi_c)charged+=w*phi_c[j];
+        value+=wx[b/4]*wy[b%4]*phi[j];
     }
 }
 
 template<int W> __device__ __forceinline__ void evaluate(
-        const float2* __restrict__ at, const long long* __restrict__ row, const float* __restrict__ given,
-        const float2* __restrict__ displacement, const long long* __restrict__ member,
+        const float2* __restrict__ at, const long long* __restrict__ row, const float2* __restrict__ displacement, const long long* __restrict__ member,
         const int* __restrict__ first, const int* __restrict__ last,
-        const float2* __restrict__ S, const int* __restrict__ end, const float* __restrict__ box,
-        const float* __restrict__ phi, const float* __restrict__ phi_c, const float* __restrict__ sorted_charge,
-        const float* __restrict__ here, const float* __restrict__ here_c, const float* __restrict__ charge,
-        const float* window, const float* outer, const float* far_phi, const float* far_phi_c,
-        const float2* __restrict__ fringe, const float* __restrict__ fringe_charge, int n_far,
-        float* __restrict__ out, int n, int n_trials, int pieces, float iw, float w2, float weight,
-        float factor, int G, int nc, float cut, int G2) {
+        const float2* __restrict__ S, const int* __restrict__ end, const float* __restrict__ box, const float* __restrict__ sorted_weight,
+        const float* __restrict__ phi, const float* __restrict__ here, const float* __restrict__ weight,
+        const float* window, const float* outer, const float* far_phi,
+        const float2* __restrict__ fringe, const float* __restrict__ fringe_weight, int n_far,
+        float* __restrict__ out, int n, int n_trials, int pieces, float iw, float w2, float factor, int G, int nc, float cut, int G2) {
     long long slot = ((long long)blockIdx.x*blockDim.x + threadIdx.x)/W;
     int lane = threadIdx.x%W;
     if (slot >= (long long)n*n_trials) return;
     int r = (int)(slot%n), trial = (int)(slot/n);
     unsigned mask = (~0u >> (32-W)) << (threadIdx.x%32/W*W);
-    float2 p = at[r], y = p;
-    if (displacement) {
-        float2 d = displacement[(long long)trial*pieces+member[r]];
-        y.x+=d.x; y.y+=d.y;
-    }
-    if (displacement && y.x==p.x && y.y==p.y) return;
+    const float2 p = at[r], d = displacement[(long long)trial*pieces+member[r]], y = make_float2(p.x+d.x,p.y+d.y);
+    if (y.x==p.x && y.y==p.y) return;
     float2 q = make_float2(y.x*iw,y.y*iw);
     float ih=1.f/window[2],u=local(q.x,window,0)*ih,v=local(q.y,window,1)*ih;
     if (!(u>=1.f && v>=1.f && u<G-2.f && v<G-2.f)) {
         if (!lane) out[slot]=__int_as_float(0x7f800000);
         return;
     }
-    float value=0.f,charged=0.f;
-    sample<W>(q,box,2*G,phi,phi_c,lane,value,charged);
-    if (outer)sample<W>(q,outer,2*G2,far_phi,far_phi_c,lane,value,charged);
+    float value=0.f;
+    sample<W>(q,box,2*G,phi,lane,value);
+    if (outer) sample<W>(q,outer,2*G2,far_phi,lane,value);
     if (S) {
-        float rc=cut*box[2],rc2=rc*rc,inv=1.f/rc;
-        Disk disk(q,box,inv,nc);
+        const float rc=cut*box[2],T=rc*rc*FLAT,invT=1.f/T,edge=cauchy(T).x;
+        Disk disk(q,box,1.f/rc,nc);
         for(int gx=disk.begin;gx<disk.limit;++gx) {
             int2 range=disk.strip(gx,end);
             int lo=range.x, hi=range.y;
             #pragma unroll 4
             for (int j=lo+lane; j<hi; j+=W) {
-                float x=q.x-S[j].x, y=q.y-S[j].y, r2=x*x+y*y;
-                if (r2<rc2) {
-                    float t=1.f+r2,w=fmaxf(0.f,(rc2-t)/rc2),w3=w*w*w;
-                    float e=w3*w3/t;
-                    value+=e;
-                    if (sorted_charge) charged+=sorted_charge[j]*e;
-                }
+                const float x=q.x-S[j].x, z=q.y-S[j].y, s=1.f+(x*x+z*z)*FLAT, w=1.f-s*invT;
+                if (w>0.f) value+=(sorted_weight ? sorted_weight[j] : 1.f)*(cauchy(s).x-edge*taylor1(w));
             }
         }
     }
     // The old position includes interactions with every row outside
     // the mesh. Neither a mesh sample nor a near pair includes these
-    // rows at the new position; add their unsplit Cauchy terms once.
+    // rows at the new position; add them once, whole.
     for (int j=lane; j<n_far; j+=W) {
-        float dx=q.x-fringe[j].x, dy=q.y-fringe[j].y;
-        float e=1.f/(1.f+dx*dx+dy*dy);
-        value+=e;
-        if (phi_c) charged+=fringe_charge[j]*e;
+        const float dx=q.x-fringe[j].x, dy=q.y-fringe[j].y;
+        value+=(fringe_weight ? fringe_weight[j] : 1.f)*cauchy(1.f+(dx*dx+dy*dy)*FLAT).x;
     }
     // Interaction with the moving piece: at its old position, excluding
     // the row itself, less at the trial position, including that row.
-    float own = 0.f, own_c = 0.f;
-    if (displacement) {
-        #pragma unroll 4
-        for (int j=first[r]+lane; j<last[r]; j+=W) {
-            float ax=p.x-at[j].x, ay=p.y-at[j].y, bx=y.x-at[j].x, by=y.y-at[j].y;
-            float before=j==r ? 0.f : __fdividef(w2,w2+ax*ax+ay*ay);
-            float e=before-__fdividef(w2,w2+bx*bx+by*by);
-            own+=e;
-            // Half of the pair force is weighted by the moving point,
-            // half by its partner. A piece can span several patches.
-            if(phi_c)own_c+=charge[row[j]]*e;
-        }
-        own = rollup<W>(own,mask);
-        if(phi_c) own_c = rollup<W>(own_c,mask);
-    } else {
-        own = given[r];
-        if(phi_c) own_c=charge[row[r]]*own;
+    float own = 0.f;
+    const float unit = FLAT/w2;
+    #pragma unroll 4
+    for (int j=first[r]+lane; j<last[r]; j+=W) {
+        const float ax=p.x-at[j].x, ay=p.y-at[j].y, bx=y.x-at[j].x, by=y.y-at[j].y;
+        const float before=j==r ? 0.f : cauchy(1.f+(ax*ax+ay*ay)*unit).x;
+        own+=(weight ? weight[row[j]] : 1.f)*(before-cauchy(1.f+(bx*bx+by*by)*unit).x);
     }
+    own = rollup<W>(own,mask);
     value = rollup<W>(value,mask);
-    if (phi_c) charged = rollup<W>(charged,mask);
     if (!lane) {
-        long long i=row[r];
-        float more = value + own - here[i];
-        float delta = phi_c ? 0.5f*(charge[i]*more + (own_c + charged - here_c[i])) : factor*more;
-        out[slot] = displacement ? out[slot] + weight*delta : delta;
+        const long long i=row[r];
+        out[slot]+=factor*(weight ? weight[i] : 1.f)*(value+own-here[i]);
     }
 }
 
 extern "C" __global__ void trials(
-        const float2* at, const long long* row, const float* given, const float2* displacement,
-        const long long* member, const int* first, const int* last, const float2* S, const int* end,
-        const float* box, const float* phi, const float* phi_c, const float* sorted_charge,
-        const float* here, const float* here_c, const float* charge,
-        const float* window, const float* outer, const float* far_phi, const float* far_phi_c,
-        const float2* fringe, const float* fringe_charge, float* out,
-        int n_far, int n, int n_trials, int pieces, float iw, float w2, float weight, float factor,
-        int G, int nc, float cut, int G2) {
-    #define ARGS at,row,given,displacement,member,first,last,S,end,box,phi,phi_c,sorted_charge, \
-                 here,here_c,charge,window,outer,far_phi,far_phi_c,fringe,fringe_charge,n_far,out,n,n_trials,pieces,iw,w2,weight,factor,G,nc,cut,G2
+        const float2* at, const long long* row, const float2* displacement, const long long* member, const int* first, const int* last,
+        const float2* S, const int* end, const float* box, const float* sorted_weight, const float* phi, const float* here, const float* weight,
+        const float* window, const float* outer, const float* far_phi, const float2* fringe, const float* fringe_weight, float* out,
+        int n_far, int n, int n_trials, int pieces, float iw, float w2, float factor, int G, int nc, float cut, int G2) {
+    #define ARGS at,row,displacement,member,first,last,S,end,box,sorted_weight,phi,here,weight,window,outer,far_phi,fringe,fringe_weight,n_far,out,n,n_trials,pieces,iw,w2,factor,G,nc,cut,G2
     if (S) evaluate<32>(ARGS); else evaluate<4>(ARGS);
     #undef ARGS
 }
 
 // Open continuous family on a common physical box. Deflate by the
-// minimum q across the lattice before the Fourier transform: constant
+// minimum of K across the lattice before the Fourier transform: constant
 // offsets disappear from both the gradient and the trial difference.
+// K(r) - K(D) with A = w / (w + r), w = a s^2, B at D: A^3 - B^3 over the sum of roots.
 extern "C" __global__ void resolved(float* plane, int n, float sh2) {
     long long i=(long long)blockIdx.x*blockDim.x+threadIdx.x;
     if (i>=(long long)n*n) return;
     int a=i/n,b=i%n;
     float x=min(a,n-a), y=min(b,n-b);
     float r=x*x+y*y,D=.5f*n*n;
-    plane[i]=(D-r)/(sh2+D)*(sh2/(sh2+r));
+    const float w=TAIL*sh2,A=w/(w+r),B=w/(w+D);
+    plane[i]=(D-r)/(w+D)*A*(A*A+A*B+B*B)/(A*sqrtf(A)+B*sqrtf(B));
 }
 
 __device__ __forceinline__ double block_sum(double x){
@@ -564,10 +532,10 @@ extern "C" __global__ void scale_amplitude(const double* partial,double* Z,float
     for(int i=threadIdx.x;i<length;i+=blockDim.x)s+=partial[i];
     s=block_sum(s);
     if(!threadIdx.x){
-        double D=.5*G2*G2,c=sh2/(D+sh2),n=count;
+        double D=.5*G2*G2,w=TAIL*(double)sh2,c=pow(w/(D+w),(double)TAIL),n=count;
         double z=s/((double)G2*G2)+n*(n-1.)*c-n*(1.-c);
         Z[j]=z;
-        gain[j]=make_float2(width2,(float)(b*n/fmax(z,1e-300)));
+        gain[j]=make_float2(width2,(float)(b*n/fmax(z,1e-30)));
     }
 }
 extern "C" __global__ void aggregate(const float* part,const float2* gain,float* mix,int n,int j){
@@ -577,7 +545,7 @@ extern "C" __global__ void aggregate(const float* part,const float2* gain,float*
 
 // Only the difference is needed. For a translated piece its moving
 // sources, including the row itself, are removed at BOTH positions.
-// For each level use q(a)-q(b)=s^2 (b-a)/((s^2+a)(s^2+b)).
+// For each level the difference of K at a and b is formed as in resolved().
 extern "C" __global__ void broad_cost(const float2* at, const float2* displacement, const long long* member,
         const int* first,const int* last,const float* box, const float* phi,const float2* gain,
         float* out,int n,int trials,int pieces,int G,int L) {
@@ -593,9 +561,9 @@ extern "C" __global__ void broad_cost(const float2* at, const float2* displaceme
         if(!lane)out[slot]=__int_as_float(0x7f800000);
         return;
     }
-    float before=0.f,after=0.f,unused=0.f;
-    sample<W>(x,box,2*G,phi,nullptr,lane,before,unused);
-    sample<W>(y,box,2*G,phi,nullptr,lane,after,unused);
+    float before=0.f,after=0.f;
+    sample<W>(x,box,2*G,phi,lane,before);
+    sample<W>(y,box,2*G,phi,lane,after);
     float own=0.f;
     #pragma unroll 2
     for(int j=first[i]+lane;j<last[i];j+=W){
@@ -604,7 +572,8 @@ extern "C" __global__ void broad_cost(const float2* at, const float2* displaceme
         float b=(y.x-p.x)*(y.x-p.x)+(y.y-p.y)*(y.y-p.y);
         for(int l=0;l<L;++l){
             float2 f=gain[l];
-            own+=f.y*(f.x/(f.x+a))*((b-a)/(f.x+b));
+            const float w=TAIL*f.x,A=w/(w+a),B=w/(w+b);
+            own+=f.y*(b-a)/(w+b)*A*(A*A+A*B+B*B)/(A*sqrtf(A)+B*sqrtf(B));
         }
     }
     unsigned mask=(~0u >> (32-W)) << (threadIdx.x%32/W*W);
@@ -613,49 +582,49 @@ extern "C" __global__ void broad_cost(const float2* at, const float2* displaceme
 }
 
 // Rows outside the mesh (their ids in far, one block each) against every row, both ways.
-extern "C" __global__ void far_on_all(const float2* __restrict__ Y, const int* __restrict__ far, float* __restrict__ grad, float* __restrict__ pot, float* __restrict__ held,
-    const float* __restrict__ charge, float* __restrict__ grad_c, float* __restrict__ pot_c, const int N, const int n_far) {
+__device__ __forceinline__ float4 whole(float2 a, float2 b, float u) {
+    const float dx = a.x - b.x, dy = a.y - b.y;
+    const float2 k = cauchy(1.f + (dx * dx + dy * dy) * FLAT);
+    const float g = k.x * k.y;
+    return make_float4(u * k.x, u * g * dx, u * g * dy, g);
+}
+extern "C" __global__ void far_on_all(const float2* __restrict__ Y, const int* __restrict__ far, float2* __restrict__ grad, float* __restrict__ pot, float* __restrict__ held,
+    const float* __restrict__ weight, const int N, const int n_far) {
     const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= N) return;
-    float fx = 0.f, fy = 0.f, ph = 0.f, q2 = 0.f, fcx = 0.f, fcy = 0.f, phc = 0.f;
+    float4 s = make_float4(0.f, 0.f, 0.f, 0.f);
     for (int a = 0; a < n_far; ++a) {
         const int j = far[a];
         if (j == i) continue;
-        const float dx = Y[i].x - Y[j].x, dy = Y[i].y - Y[j].y, q = 1.f / (1.f + dx * dx + dy * dy);
-        ph += q; q2 += q * q; fx += q * q * dx; fy += q * q * dy;
-        if (charge) { const float c = charge[j], cg = c * q * q; phc += c * q; fcx += cg * dx; fcy += cg * dy; }
+        const float4 t = whole(Y[i], Y[j], weight ? weight[j] : 1.f);
+        s.x += t.x; s.y += t.y; s.z += t.z; s.w += t.w;
     }
-    pot[i] += ph; grad[2 * i] -= 2.f * fx; grad[2 * i + 1] -= 2.f * fy;
-    if (held) held[i] += q2;
-    if (charge) { pot_c[i] += phc; grad_c[2 * i] -= 2.f * fcx; grad_c[2 * i + 1] -= 2.f * fcy; }
+    pot[i] += s.x; grad[i].x -= 2.f * s.y; grad[i].y -= 2.f * s.z;
+    if (held) held[i] += s.w;
 }
-extern "C" __global__ void all_on_far(const float2* __restrict__ Y, const int* __restrict__ far, const unsigned char* __restrict__ is_far, float* __restrict__ grad, float* __restrict__ pot, float* __restrict__ held,
-    const float* __restrict__ charge, float* __restrict__ grad_c, float* __restrict__ pot_c, const int N, const int n_far) {
+extern "C" __global__ void all_on_far(const float2* __restrict__ Y, const int* __restrict__ far, const unsigned char* __restrict__ is_far, float2* __restrict__ grad, float* __restrict__ pot, float* __restrict__ held,
+    const float* __restrict__ weight, const int N, const int n_far) {
     __shared__ float4 part[256];
-    __shared__ float3 part_c[256];
     const int t = threadIdx.x;
     if ((int)blockIdx.x >= n_far) return;
     const long long i = far[blockIdx.x];
     float4 s = make_float4(0.f, 0.f, 0.f, 0.f);
-    float3 sc = make_float3(0.f, 0.f, 0.f);
     for (int j = t; j < N; j += 256) {
         if (is_far[j]) continue;
-        const float dx = Y[i].x - Y[j].x, dy = Y[i].y - Y[j].y, q = 1.f / (1.f + dx * dx + dy * dy);
-        s.x += q; s.y += q * q * dx; s.z += q * q * dy; s.w += q * q;
-        if (charge) { const float c = charge[j], cg = c * q * q; sc.x += c * q; sc.y += cg * dx; sc.z += cg * dy; }
+        const float4 v = whole(Y[i], Y[j], weight ? weight[j] : 1.f);
+        s.x += v.x; s.y += v.y; s.z += v.z; s.w += v.w;
     }
-    part[t] = s; part_c[t] = sc;
+    part[t] = s;
     __syncthreads();
     for (int w = 128; w > 0; w >>= 1) {
-        if (t < w) { part[t].x += part[t + w].x; part[t].y += part[t + w].y; part[t].z += part[t + w].z; part[t].w += part[t + w].w; part_c[t].x += part_c[t + w].x; part_c[t].y += part_c[t + w].y; part_c[t].z += part_c[t + w].z; }
+        if (t < w) { part[t].x += part[t + w].x; part[t].y += part[t + w].y; part[t].z += part[t + w].z; part[t].w += part[t + w].w; }
         __syncthreads();
     }
     if (t) return;
-    pot[i] += part[0].x; grad[2 * i] -= 2.f * part[0].y; grad[2 * i + 1] -= 2.f * part[0].z;
+    pot[i] += part[0].x; grad[i].x -= 2.f * part[0].y; grad[i].y -= 2.f * part[0].z;
     if (held) held[i] += part[0].w;
-    if (charge) { pot_c[i] += part_c[0].x; grad_c[2 * i] -= 2.f * part_c[0].y; grad_c[2 * i + 1] -= 2.f * part_c[0].z; }
 }
-""".replace("SUBDIVISIONS", str(_PARTS)).replace("LANES", str(_LANES))
+""".replace("SUBDIVISIONS", str(_PARTS)).replace("LANES", str(_LANES)))
 
 
 
@@ -677,21 +646,69 @@ class MeshCrowdingFallback(RuntimeError):
     """Raised when even the best choice of a mesh leaves too many direct pairs; the fit then falls back to landmarks."""
 
 
-class PatchNormaliser:
-    """Mean potential of the patches of a row, each taken over at least a typical patch's worth of rows."""
+_WEIGHTS = r"""
+// Half of what every patch lacks, added to the logarithm of its weight.
+extern "C" __global__ void patch_lack(const double* __restrict__ log_a, const double* __restrict__ held, const double* __restrict__ pushed, const double* __restrict__ total, double* __restrict__ out,
+    const int M, const int N) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= M) return;
+    const double p = pushed[i] * (N / total[0]);
+    out[i] = log_a[i] + (held[i] - p) / (held[i] + p);
+}
+// Its product with a matrix, and what is known beforehand; a warp to a row.
+extern "C" __global__ void patch_mix(const double* __restrict__ mix, const double* __restrict__ x, const double* __restrict__ known, double* __restrict__ log_a, float* __restrict__ a, const int M) {
+    const int i = (blockIdx.x * blockDim.x + threadIdx.x) / 32, lane = threadIdx.x % 32;
+    if (i >= M) return;
+    double sum = 0.;
+    for (int j = lane; j < M; j += 32) sum += mix[(long long)i * M + j] * x[j];
+    for (int d = 16; d; d /= 2) sum += __shfl_down_sync(0xffffffffu, sum, d);
+    if (!lane) { sum += known[i]; log_a[i] = sum; a[i] = (float)sum; }
+}
+"""
 
-    def __init__(self, idx: xp.Tensor, B: xp.Tensor, between: xp.Tensor, projection=None):
-        n, dev = len(between), B.device
+
+class PatchBalance:
+    """The weights u of the push, q_ij ~ u_i u_j K_ij: what the rows of every patch need to be pushed as much as they are held, held to what a cloud in the plane needs.
+
+    Of all weights those that push every patch as much as its neighbours hold it make the divergence between the affinities and the similarities of the map smallest. But a body with such weights is a gas: whatever draws
+    it out it follows, ever thinner, and its edge turns to mist. With one weight for all it is a liquid: even, with an edge, and it falls into drops where it is drawn out. What a cloud needs is known beforehand: rows
+    that take the area A each are pushed by u^2 / A, so that ln u = (ln A + ln held) / 2, up to one number for the whole map. A is told by the data (see `planar_area`). Call this h, the mean over the rows of a patch.
+
+    These weights are sought by patch. An epoch gives to every patch half of what it lacks, as its partners, whose weights rise as well, make up the other half. How much it lacks two counts tell, held and pushed: if both
+    were the same, their likelihood would rise by (held - pushed) / (held + pushed) for every unit of ln u^2. Near the balance that is half the logarithm of their ratio, but never more than 1: a row far from all others is
+    not pushed at all, and its weight must not grow without bound. From y, the sum of this and of ln u so far, the new ln u is the one that makes
+
+        sum_b M_b (ln u_b - y_b)^2 + sum_b D_b (ln u_b)^2 + sum_bc L_bc ((ln u - h)_b - (ln u - h)_c)^2 / 2
+
+    smallest. M: the rows of the patch; L: its links with others, in rows: patches that are linked differ as h does. D = M (c - 1), c: how much more often than by chance a walk along the links comes back to the patch; if a
+    body takes the share s of all rows, c = 1 / s. What a whole body lacks says the less the rarer it is: one smaller than a neighbourhood cannot be pushed as much as it is held, and would swell for ever.
+
+    What such a weight does depends on the ground around a row. In a body that is smaller or thinner than the kernel reaches there is less to push against, and it would shrink. Where all the reach is filled evenly, K
+    adds up to a / (a - 1) times what K / (1 + d^2 / a) does, which reaches less far (see `_kernel`). So every row gets the weight with which it is pushed as if all of it were filled by rows like itself:
+
+        u_i sum_j u_j K_ij = a / (a - 1) sum_j K_ij / (1 + d_ij^2 / a) exp(2 l_i),    l_i the mean of ln u_b over the patches of row i.
+
+    An epoch goes half of the way there. A row far from all others holds next to nothing: it gets a small weight, and comes home.
+
+    held: N sum_j p_ij of every row; links: see `links_between`; together: see `hang_together`; apart: distances between the patches in the data.
+    """
+
+    def __init__(self, idx: xp.Tensor, B: xp.Tensor, links: xp.Tensor, held: xp.Tensor, together: xp.Tensor, apart: xp.Tensor, projection=None):
+        from ._bodies import planar_area
+        from ._host.ops import det_solve, det_sum, mm_bt
+        n, dev = len(links), B.device
         self.idx, self.B, self.projection = idx, B, projection
         self.mass = self._per_patch(xp.ones(len(B), device=dev), n).clamp_min(1e-6)
-        eye, m = xp.eye(n, device=dev, dtype=xp.float64), xp.diag(self.mass)
-        S = between.double() + 1e-12 * eye
-        lhs = m + (len(B) / n) * (eye - S / S.sum(1, keepdim=True))
-        if dev.type == "cpu":
-            from ._host.ops import det_solve
-            self.mix = det_solve(lhs, m)
-        else:
-            self.mix = xp.linalg.solve(lhs, m)
+        self.held = self._per_patch(held.contiguous(), n).clamp_min(1e-12)
+        self.log_a, self.lack, self.a, self.weight = xp.zeros(n, device=dev, dtype=xp.float64), xp.empty(n, device=dev, dtype=xp.float64), xp.empty(n, device=dev), xp.ones(len(B), device=dev)
+        M, share = xp.diag(self.mass), self.mass / det_sum(self.mass)
+        pull = xp.diag(links.sum(1)) - links
+        rare = self.mass * (together.diagonal() / share - 1.0).clamp_min(0.0)
+        h = 0.5 * (self._per_patch(held.clamp_min(1e-12).log().contiguous(), n) / self.mass + planar_area(apart, together))
+        h = h - det_sum(share * h)                                                        # all weights together change nothing: their mean, over the rows, is 0
+        found = det_solve(M + xp.diag(rare) + pull, xp.cat([M, mm_bt(pull, h[None].contiguous())], 1))
+        found = found - mm_bt(share[None].contiguous(), found.T.contiguous())
+        self.mix, self.known = found[:, :n].contiguous(), found[:, n].contiguous()
 
     def _per_patch(self, x, n, step: int = 1 << 20):
         if self.projection is not None:
@@ -705,29 +722,29 @@ class PatchNormaliser:
             total.index_add_(0, self.idx[a:a + step].reshape(-1).long(), (self.B[a:a + step] * x[a:a + step, None]).reshape(-1).double())
         return total
 
-    def __call__(self, pot: xp.Tensor, step: int = 1 << 20) -> xp.Tensor:
-        m = self.mass
-        p_vec = self._per_patch(pot, len(m)) / m
-        if pot.device.type == "cpu":
-            from ._host.ops import mm_bt
-            mean = mm_bt(self.mix, p_vec.unsqueeze(0)).squeeze(1)
-            a = (mm_bt((m / mean.clamp_min(1e-300)).unsqueeze(0), self.mix.T.contiguous()).squeeze(0) / m).float()
+    def update(self, load: xp.Tensor, count: xp.Tensor, total: xp.Tensor, step: int = 1 << 20) -> None:
+        """One epoch's step. load: u_i sum_j u_j K_ij of every row; count: sum_j K_ij / (1 + d_ij^2 / a), the row itself left out; total: the sum of the loads."""
+        M, pushed, a, out, even = len(self.mass), self._per_patch(load, len(self.mass)), self.a, self.weight, A / (A - 1.0)
+        if load.is_cuda:
+            for name, tensors, scalars, blocks in ((b"patch_lack", (self.log_a, self.held, pushed.contiguous(), total, self.lack), (M, len(load)), (M + 255) // 256),
+                                                   (b"patch_mix", (self.mix, self.lack, self.known, self.log_a, a), (M,), (M + 7) // 8)):
+                if not _launch_ex(_WEIGHTS, name, tensors, scalars, blocks, 256):
+                    raise RuntimeError("CUDA kernel launch failed")
         else:
-            mean = self.mix @ p_vec
-            a = ((m / mean.clamp_min(1e-300)) @ self.mix / m).float()
+            from ._host.ops import mm_bt
+            pushed = pushed * (len(load) / total)
+            new = self.log_a + (self.held - pushed) / (self.held + pushed)
+            self.log_a.copy_(mm_bt(self.mix, new.unsqueeze(0)).squeeze(1) + self.known)
+            a.copy_(self.log_a)
         if self.projection is not None:
-            out = xp.empty_like(pot)
-            self.projection.spread(a, out, 0.0, 1.0)
-            return out
-        out = xp.empty_like(pot)
-        if not pot.is_cuda:
-            from . import _host
-            if _host.run("spread_potential", (self.idx, self.B, a, out), ()):
-                return out
-        for i in range(0, len(pot), step):
-            idx = self.idx[i:i + step].long()
-            out[i:i + step] = (a.index_select(0, idx.reshape(-1)).view_as(idx) * self.B[i:i + step]).sum(1)
-        return out
+            self.projection.weigh(a, load, count, out, even)
+            return
+        from . import _host
+        if load.is_cuda or not _host.run("weigh", (self.idx, self.B, a, load, count, out), (even,)):
+            for i in range(0, len(out), step):
+                idx, now = self.idx[i:i + step].long(), out[i:i + step]
+                filled = load[i:i + step].clamp_min(1e-30) / (even * count[i:i + step].clamp_min(1e-30))
+                now.mul_((a.index_select(0, idx.reshape(-1)).view_as(idx) * self.B[i:i + step]).sum(1).exp() / filled.sqrt())
 
 
 def _box(mid, sites, h, dev, *fields):
@@ -769,15 +786,11 @@ class _Grid:
         condition = (35.0 / (18.0 + 16.0 * t.cos() + (2 * t).cos())).float()
         return weight, condition
 
-    def position(self, mid, sites, h, outer=0.0):
+    def position(self, mid, sites, h, outer=0.0, least=0.0):
         # Each box change renews the two Green functions. Their storage,
         # like the box address, remains valid for the life of this grid.
-        inverse = 1.0 / (_CUT * h) ** 2
-        b = min(1.0, inverse)
-        q = 1.0 - b
-        pot = b * (1.0 + q * (1.0 + q * (1.0 + q * (1.0 + q * (1.0 + q)))))
-        held = b * b * (1.0 + q * (2.0 + q * (3.0 + q * (4.0 + q * 5.0))))
-        data = _box(mid, sites, h, self.rho.device, h ** 2, inverse, outer, pot, held)
+        inverse = A / (_CUT * h) ** 2
+        data = _box(mid, sites, h, self.rho.device, h ** 2 / A, inverse, outer, float(smooth(1.0, inverse)), float(smooth(1.0, inverse, 2)), least)
         if self.slots is None:
             self.slots = data
             self.box = data[:5]
@@ -817,10 +830,9 @@ class _Grid:
                 else:
                     _radial(*args, k)
 
-    def apply(self, Y, out, charge, grad, pot, held, sorted_rows, add, value_only, keep):
+    def apply(self, Y, out, weight, grad, pot, held, S, stop, add, value_only, keep):
         self.refresh(self.updates(held is not None))
-        S, stop = sorted_rows if sorted_rows is not None else (None, None)
-        args = (Y, out, charge, grad, pot, held, S, stop, self.slots, self.rho, self.kernel,
+        args = (Y, out, weight, grad, pot, held, S, stop, self.slots, self.rho, self.kernel,
                 self.kernel2 if held is not None else None, self.condition)
         # A retained field must outlive the call that allocates it. Record
         # only the ordinary force updates that need no returned storage.
@@ -848,30 +860,31 @@ def _radial(plane, weight, out, box, k):
     _mesh_run(b"spectrum", (spec, weight, out), (n,), out.numel())
 
 
-def _plane(Y, out, charge, grad, pot, held, S, stop, box, plane, kernel, kernel2, condition,
+def _plane(Y, out, weight, grad, pot, held, S, stop, box, plane, kernel, kernel2, condition,
            add, value_only, keep):
+    """weight: of the rows, in the order of S if there is one. The rows held are counted without their weights."""
     N, n = len(Y), len(plane)
-    plane.zero_()
-    if S is None:
-        _mesh_run(b"spread", (Y, out, box, charge, plane), (N, n), N)
-    else:
-        _mesh_run(b"deposit", (S, box, charge, stop, plane), (n,), N)
-    spectrum = _spectrum(plane)
-    # Both Green functions read the same spectrum. Preserve its row-fast
-    # layout for both inverses, instead of transposing a contiguous product.
-    aux = kernel2 if held is not None else None
+
+    def density(w):
+        plane.zero_()
+        if S is None:
+            _mesh_run(b"spread", (Y, out, box, w, plane), (N, n), N)
+        else:
+            _mesh_run(b"deposit", (S, box, w, stop, plane), (n,), N)
+        return _spectrum(plane)
+
+    if held is not None:
+        spectrum = density(None)
+        _mesh_run(b"condition", (spectrum, kernel2, None), (n,), spectrum.numel())
+        phi = xp.fft.irfft2(spectrum).contiguous()
+        _mesh_run(b"gather_value", (Y, out, box, phi, held), (N, n, add), N)
+        del phi, spectrum
+    spectrum = density(weight)
     data = xp.fft.irfft2(spectrum * kernel).contiguous() if keep and not value_only else None
-    temp = None if aux is None else xp.empty_strided(
-        spectrum.shape, spectrum.stride(), dtype=spectrum.dtype, device=spectrum.device)
-    cond = None if value_only else condition
-    _mesh_run(b"condition", (spectrum, kernel, cond, aux, temp), (n,), spectrum.numel())
-    if temp is not None:
-        phi = xp.fft.irfft2(temp).contiguous()
-        _mesh_run(b"gather_value", (Y, out, box, phi, held), (N, n, 1, add), N)
-        del phi, temp
+    _mesh_run(b"condition", (spectrum, kernel, None if value_only else condition), (n,), spectrum.numel())
     phi = xp.fft.irfft2(spectrum).contiguous()
     if value_only:
-        _mesh_run(b"gather_value", (Y, out, box, phi, pot), (N, n, 0, add), N)
+        _mesh_run(b"gather_value", (Y, out, box, phi, pot), (N, n, add), N)
         return phi
     _mesh_run(b"compact", (Y, out, box, phi, grad, pot), (N, n, add), N)
     return data
@@ -897,19 +910,23 @@ def _box_tails(Y, limit, block=1 << 22):
 
 
 class CauchyRepulsion2D:
-    """rep, Z = self(Y): gradient of the push's part of the objective, and Z (1-element device float64 tensor)."""
+    """rep, Z = self(Y): gradient of the push's part of the objective, and Z, the sum of all u_i u_j K_ij (1-element device float64 tensor).
 
-    def __init__(self, N: int, dev: xp.device, grid_size: int | None = None, normaliser: PatchNormaliser | None = None, share: "CauchyRepulsion2D | None" = None):
-        self.N, self.dev, self.normaliser, self.share = int(N), dev, normaliser, share
+    balance: the weights u (see `PatchBalance`), which take one step with every call; without it, or with balanced=False, all are 1.
+    """
+
+    def __init__(self, N: int, dev: xp.device, grid_size: int | None = None, balance: PatchBalance | None = None, share: "CauchyRepulsion2D | None" = None):
+        self.N, self.dev, self.balance, self.share = int(N), dev, balance, share
         self.is_cuda = dev.type == "cuda"
         self.exact_only = False
-        self.charge, self.Z = None, 1.0
+        self.weight, self.Z = None, 1.0
         self.nobody = xp.zeros(N, device=dev, dtype=xp.bool) if share is None else share.nobody
         self.grad = xp.empty((N, 2), device=dev) if share is None else share.grad
         self.pot = xp.empty(N, device=dev) if share is None else share.pot
         self.held = xp.empty(N, device=dev) if share is None else share.held
+        self.load = xp.empty(N, device=dev) if share is None else share.load
         self.cells = None if share is None else share.cells
-        self.box = self.count = self.fringe = self.fringe_charge = self._coarse = None
+        self.box = self.count = self.fringe = self.fringe_weight = self._coarse = None
         if self.is_cuda:
             self.basis = {} if share is None else share.basis
             self.pinned = grid_size is not None
@@ -940,7 +957,7 @@ class CauchyRepulsion2D:
                 self.mesh.resize(2 * G, self.basis)
         else:
             self.G, self.rho, self.kernel, self.kernel2, self.count, self.box = G, None, None, None, None, None
-            self.nc, self.reach, self.sharp = int(math.ceil(G / _CUT_CPU)) + 1, _CUT_CPU, 1.0 / (2.0 * _S * _S)
+            self.nc, self.reach = int(math.ceil(G / _CUT_CPU)) + 1, _CUT_CPU
             self.offset2 = xp.arange(G + 1, device=self.dev, dtype=xp.float32).square_()
             self.grid = G, G
             self.origin = 0, 0
@@ -967,8 +984,8 @@ class CauchyRepulsion2D:
         if self.for_trial:
             extent = w + 3.0 * t
         else:
-            if width <= 0.94 * (G - 6) / _CUT:
-                w = max(width + 2.0e-3, min(w, (G - 6) / _CUT))
+            if width <= 0.94 * (G - 6) * _RESOLVED:
+                w = max(width + 2.0e-3, min(w, (G - 6) * _RESOLVED))
             extent = w
         self.limits = xp.tensor([[m - 0.5 * w for m in mid], [m + 0.5 * w for m in mid]], device=self.dev, dtype=xp.float64)
         n = 2 * G
@@ -980,7 +997,7 @@ class CauchyRepulsion2D:
 
         while 2 * a <= G and cells(2 * a) < cells(a):
             a *= 2
-        if extent * _CUT > G - 6 and 2 * a <= G:
+        if extent > (G - 6) * _RESOLVED and 2 * a <= G:
             H = extent / (a - guard)
             if self.coarser is None or self.coarser.capacity < 2 * a or self.coarser.capacity >= 4 * a:
                 self.outer = self.coarser = None
@@ -989,15 +1006,15 @@ class CauchyRepulsion2D:
                 self.coarser.resize(2 * a, self.basis)
             self.outer = self.coarser
             self.outer.position(mid, a, H)
-            h, sites, inverse = H * a / n, n, 1.0 / (_CUT * H) ** 2
+            h, sites, inverse = H * a / n, n, A / (_CUT * H) ** 2
         else:
             self.outer = None
             h, sites, inverse = extent / (G - 6), G, 0.0
         self.h = h
-        self.mesh.position(mid, sites, h, inverse)
+        self.mesh.position(mid, sites, h, inverse, (1.0 + 2.0 * w * w / A) ** -A)
         self.box = self.mesh.box
         self.nc = int(math.ceil(sites / _CUT)) + 1
-        self.near = _CUT * h > 1.0
+        self.near = h > _RESOLVED
 
     def _outside(self, Y: xp.Tensor) -> xp.Tensor:
         if not self.is_cuda:
@@ -1053,20 +1070,20 @@ class CauchyRepulsion2D:
         if self.for_trial:
             extent = w + 3.0 * t
         else:
-            if width <= 0.94 * (G - 6) / _CUT:
-                w = max(width + 2.0e-3, min(w, (G - 6) / _CUT))
+            if width <= 0.94 * (G - 6) * _RESOLVED:
+                w = max(width + 2.0e-3, min(w, (G - 6) * _RESOLVED))
             extent = w
         n = 2 * G
         guard = int(_CUT) + 2
         a = 2 * guard
         while 2 * a <= G and (n * n + 4 * (2 * a) ** 2) / (1.0 - guard / (2 * a)) ** 2 < (n * n + 4 * a * a) / (1.0 - guard / a) ** 2:
             a *= 2
-        if extent * _CUT > G - 6 and 2 * a <= G:
+        if extent > (G - 6) * _RESOLVED and 2 * a <= G:
             H = extent / (a - guard)
             h, sites = H * a / n, n
         else:
             h, sites = extent / (G - 6), G
-        if not (_CUT * h > 1.0):
+        if not (h > _RESOLVED):
             return 0.0
         nc = int(math.ceil(sites / _CUT)) + 1
         if nc * nc >= 1 << 31:
@@ -1080,7 +1097,7 @@ class CauchyRepulsion2D:
             self.box, self.nc = old_box, old_nc
 
     def _set_exact_cpu(self) -> None:
-        self.G, self.nc, self.near, self.reach, self.sharp, self.max_far, self.width = 0, 1, True, 1e18, 0.0, 0, math.inf
+        self.G, self.nc, self.near, self.reach, self.max_far, self.width = 0, 1, True, 1e18, 0, math.inf
         self.rho = self.kernel = self.kernel2 = self.count = None
         self.box = xp.tensor([0.0, 0.0, 1.0], device=self.dev)
         self.order = xp.arange(self.N, device=self.dev, dtype=xp.int32), xp.tensor([self.N], device=self.dev, dtype=xp.int32)
@@ -1196,50 +1213,27 @@ class CauchyRepulsion2D:
             pairs = self._direct_pairs(Y, out)
         return out
 
-    def _trials(self, Q, row, out, given, displacement, member, first, last, width, weight):
-        here, here_c = self.here
-        phi_c = (None, None) if here_c is None else self.phi_c
-        trials, pieces = displacement.shape[:2] if displacement is not None else (1, 0)
+    def add_cost(self, points, row, displacement, member, first, last, width, share, out):
+        """Adds to out what the push changes, times N, for every row of a piece that is moved, by share. A map of 1 / width of the size was prepared."""
+        trials, pieces = displacement.shape[:2]
         block = 32 if self.near else 4
         if len(row):
-            self._run(b"trials", (Q, row, given, displacement, member, first, last, self.cells[3] if self.near else None,
-                                  self.end, self.box, self.phi[0], phi_c[0], self.sorted_charge, here, here_c, self.charge,
-                                  self.window, self.outer.box if self.outer else None, self.phi[1], phi_c[1],
-                                  self.fringe, self.fringe_charge, out),
-                      (0 if self.fringe is None else len(self.fringe), len(row), trials, pieces, 1.0 / width, width * width, weight, self.N / self.Z,
+            self._run(b"trials", (points, row, displacement, member, first, last, self.cells[3] if self.near else None,
+                                  self.end, self.box, self.sorted_weight, self.phi[0], self.pot, self.weight,
+                                  self.window, self.outer.box if self.outer else None, self.phi[1],
+                                  self.fringe, self.fringe_weight, out),
+                      (0 if self.fringe is None else len(self.fringe), len(row), trials, pieces, 1.0 / width, width * width, share * self.N / self.Z,
                        self.G, self.nc, _CUT, self.outer.n // 2 if self.outer else 0), (len(row) * trials * block + 255) // 256)
 
-    def add_cost(self, A, row, displacement, member, first, last, width, weight, out):
-        self._trials(A, row, out, None, displacement, member, first, last, width, weight)
-
-    def _potential_at_cpu(self, Q: xp.Tensor, charged: bool) -> xp.Tensor:
+    def cost(self, Q: xp.Tensor, row: xp.Tensor, own: xp.Tensor) -> xp.Tensor:
+        """The same for places Q of single rows, on the CPU. own: u_j K_ij with the moving piece at the old place, less at the new one."""
         out = xp.empty(len(Q), device=self.dev)
-        phi, charge = (self.phi_c, self.sorted_charge) if charged else (self.phi, None)
-        self._run(b"potential_at", (Q, self.sorted if self.near else None, charge, self.end, self.box, phi, out),
-                  (len(Q), self.G, 2 * self.G, self.nc, self.reach, self.sharp, int(self.near)), (len(Q) + 255) // 256)
+        self._run(b"potential_at", (Q, self.sorted if self.near else None, self.sorted_weight, self.end, self.box, self.phi, out),
+                  (len(Q), self.G, 2 * self.G, self.nc, self.reach, int(self.near)), (len(Q) + 255) // 256)
         if self.fringe is not None and len(self.fringe) > 0:
-            from . import _host
-            fc = self.fringe_charge if charged else None
-            args = Q, self.fringe, fc, out
-            dims = len(Q), len(self.fringe)
-            if not _host.run("add_fringe", args, dims):
-                from ._kernels_cpu import add_fringe
-                add_fringe(Q.numpy(), self.fringe.numpy(),
-                           fc.numpy() if fc is not None else xp.empty(0, dtype=xp.float32).numpy(),
-                           out.numpy(), *dims)
-        return out
-
-    def cost(self, Q: xp.Tensor, row: xp.Tensor, own: xp.Tensor, own_c: xp.Tensor | None = None) -> xp.Tensor:
-        if self.is_cuda:
-            out = xp.empty(len(Q), device=self.dev)
-            self._trials(Q.contiguous(), row.long().contiguous(), out, own.float().contiguous(), None, None, None, None, 1.0, 1.0)
-            return out
-        here, here_c, scale = self.here
-        more = self._potential_at_cpu(Q, False) + own - here[row]
-        if here_c is None:
-            return (scale * more).float()
-        oc = own_c if own_c is not None else self.charge[row] * own
-        return (0.5 * scale * (self.charge[row] * more + self._potential_at_cpu(Q, True) + oc - here_c[row])).float()
+            self._run(b"add_fringe", (Q, self.fringe, self.fringe_weight, out), (len(Q), len(self.fringe)))
+        change = (out + own - self.pot[row]) * (self.N / self.Z)
+        return change if self.weight is None else change * self.weight[row]
 
     def release(self) -> None:
         if not self.is_cuda and self.retained:
@@ -1248,63 +1242,109 @@ class CauchyRepulsion2D:
             # Release their full-grid filters before the finer mesh grows.
             if self.share is not None:
                 self.kernel = self.kernel2 = None
-        self.phi = self.phi_c = self.end = self.sorted = self.sorted_charge = self.here = None
-        self.fringe = self.fringe_charge = None
+        self.phi = self.end = self.sorted = self.sorted_weight = self.weight = None
+        self.fringe = self.fringe_weight = None
 
+    # ---- CPU path: one grid with cubic splines, or all pairs ----
     def _transform_cpu(self, order: int):
-        a, at_0 = 0.0, 1.0
-        if self.near:
-            a = 1.0 / (2.0 * (_S * self.h) ** 2)
-            at_0 = -math.expm1(-a) if order == 1 else 1.0 - math.exp(-a) * (1.0 + a)
+        """The spectrum of what the mesh carries of K, or of the rows held, and what a row has of it from itself."""
+        from ._mesh_cpu import DEGREE
+        inverse = A / (_CUT_CPU * self.h) ** 2 if self.near else math.inf
 
         def sharpen(size):
             omega = math.pi * xp.arange(size + 1, device=self.dev, dtype=xp.float32) / size
             return ((6.0 / (4.0 + 2.0 * xp.cos(omega))) ** 2).numpy()
 
-        kernel = self.workspace.prepare(self.grid, self.offset2.numpy(), self.h, order, a,
-                                        sharpen, xp.get_num_threads())
-        return kernel, at_0
+        kernel = self.workspace.prepare(self.grid, self.offset2.numpy(), self.h ** 2 / A, order, inverse, sharpen, xp.get_num_threads())
+        return kernel, float(smooth(1.0, inverse, order, DEGREE))
 
-    def _deposit_pair(self, Y, out, charge):
-        """The charged density can borrow the still-empty second spectrum.
-
-        Read its gradient first. That leaves both spectra free for the
-        two filters on the ordinary density, already in the first slab.
-        No pair of scatter passes or extra grid is needed.
-        """
+    def _field_cpu(self, Y, out, weight, held):
+        """The potential and its gradient on every row, and the rows held. Returns the potential on the mesh."""
         from . import _host
-        if not _host.invoke("fourier_support", (), self.grid):
-            return None, None
-        rho = self.workspace.density(*self.grid)
-        other = self.workspace.density(*self.grid, slot=1)
-        args = Y, out, self.box, charge, xp.from_numpy(rho), xp.from_numpy(other)
-        if not _host.run("spread_pair", args, (self.N, 2 * self.G, *self.origin)):
-            return None, None
-        return rho, other
-
-    def _field_cpu(self, Y, out, charge, grad, pot, held=None, *, rho=None, slot=0):
-        stride = 2 * self.G
-        if rho is None:
-            rho = self.workspace.density(*self.grid)
-            self._run(b"spread", (Y, out, self.box, charge, xp.from_numpy(rho)), (self.N, stride, *self.origin))
-        fields = self.workspace.convolve(rho, self.kernel, None if held is None else self.kernel2,
-                                         xp.get_num_threads(), slot)
-        from . import _host
-        phi = xp.from_numpy(fields[0])
-        square = xp.from_numpy(fields[1]) if held is not None else None
-        own = self.held_0 if held is not None else 0.0
-        args = Y, out, self.box, phi, grad, pot, square, held
-        if not _host.run("sample_field", args, (self.N, stride, *self.origin, own)):
-            if held is not None:
-                self._run(b"gather_value", (Y, out, self.box, square, held), (self.N, stride, own, *self.origin))
-            self._run(b"gather", (Y, out, self.box, phi, grad, pot), (self.N, stride, *self.origin))
+        mesh, size, threads = self.workspace, (self.N, 2 * self.G, *self.origin), xp.get_num_threads()
+        # Only code for wide registers spreads two densities, and reads two
+        # fields, in one pass over the rows. The rows held have no weights.
+        both = held is not None and weight is not None and _host.invoke("two_at_once", (), self.grid)
+        mesh.begin(*self.grid, 1 + both)
+        rho, square = mesh.density(*self.grid), None
+        if both:
+            other = mesh.density(*self.grid, slot=1)
+            both = _host.run("spread_pair", (Y, out, self.box, weight, xp.from_numpy(other), xp.from_numpy(rho)), size)
+        if both:
+            square = xp.from_numpy(mesh.convolve(other, self.kernel2, threads, slot=1))
+        elif held is not None:
+            self._run(b"spread", (Y, out, self.box, None, xp.from_numpy(rho)), size)
+            values = xp.from_numpy(mesh.convolve(rho, self.kernel2, threads))
+            self._run(b"gather_value", (Y, out, self.box, values, held), (*size[:2], self.held_0, *self.origin))
+            rho = mesh.density(*self.grid)
+        if not both:
+            self._run(b"spread", (Y, out, self.box, weight, xp.from_numpy(rho)), size)
+        phi = xp.from_numpy(mesh.convolve(rho, self.kernel, threads))
+        args = Y, out, self.box, phi, self.grad, self.pot
+        if not _host.run("sample_field", (*args, square, held if both else None), (*size, self.held_0 if both else 0.0)):
+            self._run(b"gather", args, size)
         return phi
 
-    def _field_cuda(self, Y, out, charge, grad, pot, held=None, *, sorted_rows=None, keep=False, value_only=False):
-        args = Y, out, charge, grad, pot, held, sorted_rows
-        first = self.mesh.apply(*args, 0, value_only, keep)
-        second = None if self.outer is None else self.outer.apply(*args, 1, value_only, keep)
-        return first, second
+    def _on_cpu(self, Y, count, keep, weight):
+        out = self.nobody
+        if self.G or self.box is None:
+            from ._mesh_cpu import extent
+            x0, y0, x1, y1 = extent(Y)
+            if not math.isfinite(x0 + y0 + x1 + y1):
+                raise FloatingPointError("The map contains non-finite coordinates")
+            fits = self.box is not None and 1.5 * max(x1 - x0, y1 - y0) >= self.width
+            if fits and not (x0 > self.bounds[0] and y0 > self.bounds[1] and x1 < self.bounds[2] and y1 < self.bounds[3]):
+                out = self._outside(Y)
+                fits = int(out.sum()) <= self.max_far
+            if not fits:
+                out = self._fit(Y, [x0, y0], [x1, y1])
+        N, held = self.N, self.held if count else None
+        self.release()
+        if self.G:
+            from ._mesh_cpu import window
+            if keep:
+                grid, self.origin = (self.G, self.G), (0, 0)
+            else:
+                grid, self.origin = window(Y, None if out is self.nobody else out, self.box,
+                                           (x0, y0, x1, y1), self.G, _SIZES["cpu"])
+            if grid != self.grid:
+                self.grid, self.kernel, self.kernel2 = grid, None, None
+            if self.kernel is None:
+                self.kernel, self.pot_0 = self._transform_cpu(1)
+            if count and self.kernel2 is None:
+                self.kernel2, self.held_0 = self._transform_cpu(2)
+            phi = self._field_cpu(Y, out, weight, held)
+            if keep:
+                self.workspace.retain(self.retained)
+                self.phi = phi
+        # Without a subsequent trial the original, unpermuted sites suffice.
+        from . import _host
+        finished = (self.near and self.G and not keep and weight is not None
+                    and _host.run("weighted_pairs", (Y, out, self.box, weight, self.grad, self.pot, held), (N, self.nc, self.reach)))
+        if self.near and not finished:
+            if self.G:
+                self._count_cells(Y, out)
+                slot, cell, row, S = self.cells
+                end = xp.cumsum(self.count, 0, dtype=xp.int32)
+                self._run(b"sort_cells", (Y, cell, slot, end, self.count, S, row), (N,))
+                sorted_weight = None if weight is None else weight[row.long()]
+            else:
+                (row, end), S, sorted_weight = self.order, Y.contiguous(), weight
+            self._run(b"near_pairs", (S, end, row, self.box, self.grad, self.pot, held, sorted_weight), (N, self.nc, self.reach, int(not self.G)))
+            if keep:
+                self.end, self.sorted, self.sorted_weight = end, S, sorted_weight
+        if out is not self.nobody:
+            far = out.nonzero().squeeze(1).to(xp.int32)
+            if len(far):
+                if keep:
+                    self.fringe = Y[far.long()].contiguous()
+                    self.fringe_weight = None if weight is None else weight[far.long()].contiguous()
+                self._run(b"far_on_all", (Y, far, self.grad, self.pot, held, weight), (N, len(far)))
+                self._run(b"all_on_far", (Y, far, out, self.grad, self.pot, held, weight), (N, len(far)), blocks=len(far))
+        total = xp.zeros(1, device=self.dev, dtype=xp.float64)
+        own, least = (self.pot_0, (1.0 + 2.0 * self.width ** 2 / A) ** -A) if self.G else (0.0, 0.0)
+        self._run(b"finish", (out, self.grad, self.pot, held, weight, self.load, total), (N, float(own), float(least)))
+        return total
 
     def _wide(self, Y, scales, trial):
         active = [(float(w), float(s)) for w, s in scales if w > 0.0]
@@ -1319,8 +1359,8 @@ class CauchyRepulsion2D:
         def spacing(s):
             return ((1.0 + 2.0 * _MARGIN) * width + 2.0e-3 * s) / (G - 6)
 
-        rest = [(w, s) for w, s in active if _CUT * spacing(s) > s]
-        wide = [(w, s) for w, s in active if _CUT * spacing(s) <= s]
+        rest = [(w, s) for w, s in active if spacing(s) > _RESOLVED * s]
+        wide = [(w, s) for w, s in active if spacing(s) <= _RESOLVED * s]
         if not wide:
             return rest, None
         h = spacing(min(s for _, s in wide))
@@ -1357,7 +1397,7 @@ class CauchyRepulsion2D:
             self._run(b"scale_amplitude", (partial, Z, gain), (num, j, n, len(Y), s * s, w, sh2), 1)
             self._run(b"aggregate", (kernel, gain, mix), (n, j), num)
         del partial, kernel
-        self._run(b"condition", (spec, mix, None if trial else grid.condition, None, None), (n,), num)
+        self._run(b"condition", (spec, mix, None if trial else grid.condition), (n,), num)
         phi = xp.fft.irfft2(spec).contiguous()
         if trial:
             return rest, (box, phi, gain, Z)
@@ -1372,7 +1412,7 @@ class CauchyRepulsion2D:
             if self._coarse is None:
                 self._coarse = CauchyRepulsion2D(self.N, self.dev, grid_size=self.meshes[0], share=self)
             for w, s in rest:
-                dest.add_(self._coarse(Y / s, normalised=False)[0], alpha=w / s)
+                dest.add_(self._coarse(Y / s, balanced=False)[0], alpha=w / s)
 
     def add_scales(self, Y, scales, A, row, steps, member, first, last, change):
         rest, data = self._wide(Y, scales, True)
@@ -1383,132 +1423,32 @@ class CauchyRepulsion2D:
                       (len(A), len(steps), steps.shape[1], self.meshes[0], len(gain)), (len(A) * len(steps) + 63) // 64)
             del phi
         for w, s in rest:
-            self.prepare(Y / s, normalised=False)
+            self.prepare(Y / s, balanced=False)
             self.add_cost(A, row, steps, member, first, last, s, w, change)
             self.release()
 
-    def prepare(self, Y, *, normalised):
-        self(Y, keep=True, normalised=normalised, _value_only=True)
+    def prepare(self, Y, *, balanced):
+        """What `add_cost` and `cost` need of the map Y, before pieces of it are moved."""
+        self(Y, keep=True, balanced=balanced, _value_only=True)
 
     @xp.no_grad()
-    def __call__(self, Y: xp.Tensor, count: bool = False, keep: bool = False, renew: bool = False, normalised: bool = True, _value_only: bool = False):
-        if not self.is_cuda:
-            normalised = normalised and self.normaliser is not None
-            if normalised and self.charge is None:
-                self.renewed = self.before = self(Y, normalised=False)[1]
-                self.charge = self.normaliser(self.pot)
-                self.grad_c, self.pot_c = xp.empty_like(self.grad), xp.empty_like(self.pot)
-            out = self.nobody
-            if self.G or self.box is None:
-                from ._mesh_cpu import extent
-                x0, y0, x1, y1 = extent(Y)
-                if not math.isfinite(x0 + y0 + x1 + y1):
-                    raise FloatingPointError("The map contains non-finite coordinates")
-                fits = self.box is not None and 1.5 * max(x1 - x0, y1 - y0) >= self.width
-                if fits and not (x0 > self.bounds[0] and y0 > self.bounds[1] and x1 < self.bounds[2] and y1 < self.bounds[3]):
-                    out = self._outside(Y)
-                    fits = int(out.sum()) <= self.max_far
-                if not fits:
-                    out = self._fit(Y, [x0, y0], [x1, y1])
-            N, held = self.N, self.held if count else None
-            charge, grad_c, pot_c, renewed, before = (self.charge, self.grad_c, self.pot_c, self.renewed, self.before) if normalised else (None,) * 5
-            self.release()
-            if self.G:
-                from ._mesh_cpu import window
-                if keep:
-                    grid, self.origin = (self.G, self.G), (0, 0)
-                else:
-                    grid, self.origin = window(Y, None if out is self.nobody else out, self.box,
-                                               (x0, y0, x1, y1), self.G, _SIZES["cpu"])
-                if grid != self.grid:
-                    self.grid, self.kernel, self.kernel2 = grid, None, None
-                self.workspace.begin(*grid, held is not None, keep and charge is not None)
-                if self.kernel is None:
-                    self.kernel, self.pot_0 = self._transform_cpu(1)
-                if count and self.kernel2 is None:
-                    self.kernel2, self.held_0 = self._transform_cpu(2)
-                rho = paired = None
-                if charge is not None and held is not None and not keep:
-                    rho, paired = self._deposit_pair(Y, out, charge)
-                    if paired is not None:
-                        self._field_cpu(Y, out, charge, grad_c, pot_c, rho=paired, slot=1)
-                phi = self._field_cpu(Y, out, None, self.grad, self.pot, held, rho=rho)
-                if keep:
-                    self.workspace.retain(self.retained)
-                    self.phi = phi
-                del phi
-                if charge is not None and paired is None:
-                    phi = self._field_cpu(Y, out, charge, grad_c, pot_c)
-                    if keep:
-                        self.workspace.retain(self.retained)
-                        self.phi_c = phi
-                    del phi
-            # Without a subsequent trial the original, unpermuted sites
-            # suffice. The direct contribution to charge * grad + grad_c
-            # goes straight to grad_c, just as in the GPU sum.
-            from . import _host
-            finished = (self.near and self.G and not keep and charge is not None
-                        and _host.run("weighted_pairs", (Y, out, self.box, charge, self.pot, held, grad_c, pot_c),
-                                      (N, self.nc, self.reach, self.sharp)))
-            if self.near and not finished:
-                if self.G:
-                    self._count_cells(Y, out)
-                    slot, cell, row, S = self.cells
-                    end = xp.cumsum(self.count, 0, dtype=xp.int32)
-                    self._run(b"sort_cells", (Y, cell, slot, end, self.count, S, row), (N,))
-                    sorted_charge = None if charge is None else charge[row.long()]
-                else:
-                    (row, end), S, sorted_charge = self.order, Y.contiguous(), charge
-                self._run(b"near_pairs", (S, end, row, self.box, self.grad, self.pot, held, sorted_charge, grad_c, pot_c), (N, self.nc, self.reach, self.sharp, int(not self.G)))
-                if keep:
-                    self.end, self.sorted, self.sorted_charge = end, S, sorted_charge
-            if out is not self.nobody:
-                far = out.nonzero().squeeze(1).to(xp.int32)
-                if len(far):
-                    if keep:
-                        self.fringe = Y[far.long()].contiguous()
-                        self.fringe_charge = None if charge is None else charge[far.long()].contiguous()
-                    self._run(b"far_on_all", (Y, far, self.grad, self.pot, held, charge, grad_c, pot_c), (N, len(far)))
-                    self._run(b"all_on_far", (Y, far, out, self.grad, self.pot, held, charge, grad_c, pot_c), (N, len(far)), blocks=len(far))
-            total = xp.zeros(1, device=self.dev, dtype=xp.float64)
-            self._run(b"finish", (out, self.grad, self.pot, held, charge, grad_c, pot_c, renewed, before, total), (N, float(self.pot_0) if self.G else 0.0))
-            safe_total = total.clamp_min(1e-300)
-            safe_before = None if before is None else before.clamp_min(1e-300)
-            self.Z = float(safe_total.item())
-            if keep:
-                self.here = self.pot, pot_c, N / safe_total if charge is None else renewed / safe_before
-            if charge is None:
-                return self.grad.mul_(2.0 / safe_total), total
-            self.before = total
-            if renew:
-                self.charge, self.renewed = self.normaliser(self.pot), total
-            return self.grad, total
-
-        normalised = normalised and self.normaliser is not None
-        if normalised and self.charge is None:
-            self(Y, keep=True, normalised=False, _value_only=True)
-            self.charge, self.Z_charge, self.Z_last = self.normaliser(self.here[0]), self.Z, self.Z
-            self.grad_c, self.pot_c = xp.empty_like(self.grad), xp.empty_like(self.pot)
-            self.release()
-        if normalised:
-            self.charge.mul_(self.Z_charge / max(self.Z_last, 1e-300))
-            self.Z_charge = self.Z_last
-        out = self.geometry(Y, keep)
-        Z_t = self.field(Y, out, count, normalised, keep, _value_only)
-        own, charge = self.pot, self.charge if normalised else None
-        self.Z = Z = float(Z_t.item())
+    def __call__(self, Y: xp.Tensor, count: bool = False, keep: bool = False, balanced: bool = True, _value_only: bool = False):
+        balance = self.balance if balanced else None
+        weight = None if balance is None else balance.weight
+        count = count or balance is not None and not _value_only
+        if self.is_cuda:
+            out = self.geometry(Y, keep)
+            total = self.field(Y, out, count, weight, keep, _value_only)
+        else:
+            total = self._on_cpu(Y, count, keep, weight)
+        self.Z = float(total.item())
         if keep:
-            self.here = own, self.pot_c if normalised else None
+            self.weight = weight
         if _value_only:
-            if charge is not None:
-                self.Z_last = Z
-            return None, Z_t
-        if charge is None:
-            return self.grad.mul_(2.0 / Z), Z_t
-        rep, self.Z_last = self.grad, Z
-        if renew:
-            self.charge, self.Z_charge = self.normaliser(own), Z
-        return rep, Z_t
+            return None, total
+        if balance is not None:
+            balance.update(self.load, self.held, total)
+        return self.grad, total
 
     def geometry(self, Y, keep=False):
         """Choose a valid mesh for this map, checking real extrema on every step."""
@@ -1533,45 +1473,47 @@ class CauchyRepulsion2D:
         key = self.mesh.token, None if self.coarser is None else self.coarser.token, self.cell_token
         return key, tuple(g.updates(True) for g in grids)
 
-    def field(self, Y, out, count, normalised, keep=False, _value_only=False, updates=()):
+    def field(self, Y, out, count, weight, keep=False, _value_only=False, updates=()):
         """Compute the complete CUDA field at the current position."""
         if updates:
             self.mesh.refresh(updates[0])
             if self.outer is not None:
                 self.outer.refresh(updates[1])
         N, held = self.N, self.held if count else None
-        charge, grad_c, pot_c = (self.charge, self.grad_c, self.pot_c) if normalised else (None, None, None)
-        self.end = self.sorted_charge = None
-        sorted_rows = None
-        sorted_charge = charge
+        S = stop = end = self.end = self.sorted_weight = None
+        ordered = weight
         if self.near or (_PARTS * self.nc) ** 2 <= N:
             end = self._count_cells(Y, out, _PARTS)
             slot, cell, row, S = self.cells
             xp.cumsum(end, 0, dtype=xp.int32, out=end)
-            sorted_charge = xp.empty_like(charge) if charge is not None else None
-            self._run(b"sort_cells", (Y, cell, slot, end, charge, S, row, sorted_charge), (N,))
-            sorted_rows = S, end[-2:]
-        phi = self._field_cuda(Y, out, None, self.grad, self.pot, held, sorted_rows=sorted_rows, keep=keep, value_only=_value_only)
+            ordered = xp.empty_like(weight) if weight is not None else None
+            self._run(b"sort_cells", (Y, cell, slot, end, weight, S, row, ordered), (N,))
+            stop = end[-2:]
+        args = Y, out, ordered, self.grad, self.pot, held, S, stop
+        phi = self.mesh.apply(*args, 0, _value_only, keep), None if self.outer is None else self.outer.apply(*args, 1, _value_only, keep)
         self.phi, phi = phi if keep else None, None
-        if charge is not None:
-            phi = self._field_cuda(Y, out, sorted_charge, grad_c, pot_c, sorted_rows=sorted_rows, keep=keep, value_only=_value_only)
-            self.phi_c, phi = phi if keep else None, None
         if self.near:
-            self._run(b"near_pairs", (S, end, row, self.box, self.grad, self.pot, held, sorted_charge, grad_c, pot_c if keep else None),
-                      (self.nc, _CUT, 0.0), (N * _LANES + 255) // 256)
+            self._run(b"near_pairs", (S, end, row, self.box, self.grad, self.pot, held, ordered), (self.nc, _CUT), (N * _LANES + 255) // 256)
             if keep:
-                self.end, self.sorted_charge = end, sorted_charge
-        self.fringe = self.fringe_charge = None
+                self.end, self.sorted_weight = end, ordered
+        self.fringe = self.fringe_weight = None
         if self.max_far:
             far = out.nonzero().squeeze(1).to(xp.int32)
             n_far = len(far)
             if n_far:
                 if keep:
                     self.fringe = Y[far]
-                    self.fringe_charge = None if charge is None else charge[far]
-                self._run(b"far_on_all", (Y, far, self.grad, self.pot, held, charge, grad_c, pot_c), (N, n_far))
-                self._run(b"all_on_far", (Y, far, out, self.grad, self.pot, held, charge, grad_c, pot_c), (N, n_far), blocks=n_far)
-        args = out, self.pot, held, charge, pot_c if keep else None, self.grad, None if _value_only else grad_c
-        if not _launch_ex(_BOUNDARY, b"local_fields", (*args, self.mesh.slots), (N, 1.0 / N), (N + 255) // 256, 256):
+                    self.fringe_weight = None if weight is None else weight[far]
+                self._run(b"far_on_all", (Y, far, self.grad, self.pot, held, weight), (N, n_far))
+                self._run(b"all_on_far", (Y, far, out, self.grad, self.pot, held, weight), (N, n_far), blocks=n_far)
+        inside = xp.zeros(1, device=self.dev, dtype=xp.float64)
+        self._exact(b"weigh", (out, weight, inside))
+        self._exact(b"local_fields", (out, self.pot, held, weight, self.load, inside, self.mesh.slots))
+        total = self.load.sum(dtype=xp.float64).clamp_min_(1e-30).reshape(1)
+        if not _value_only:
+            self._exact(b"share_force", (self.grad, weight, total))
+        return total
+
+    def _exact(self, name, tensors):
+        if not _launch_ex(_BOUNDARY, name, tensors, (self.N,), (self.N + 255) // 256, 256):
             raise RuntimeError("CUDA kernel launch failed")
-        return self.pot.sum(dtype=xp.float64).clamp_min_(1e-300).reshape(1)

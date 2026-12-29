@@ -128,16 +128,12 @@ def test_forward_copy_is_optional(failure):
     n = 525
     Y = torch.arange(2*n, dtype=torch.float32, device=dev).view(n, 2)
     expected = Y.clone()
-    fit = torch.tensor([[5., 3., 1.]], device=dev)
-    state = {'fresh': False, 'fit': fit}
     calls = []
 
-    def step(y, graph, links, *, grid_size, targets):
+    def step(y, graph, links, *, grid_size):
         assert torch.equal(y, expected)
-        assert targets.levels[0]['fit'] is fit and not targets.levels[0]['fresh']
         calls.append([t.copy is not None for t in (graph.idx, links.to)])
         if len(calls) == 1:
-            state.update(fit=torch.zeros_like(fit), fresh=True)
             y.fill_(torch.nan)
             raise RuntimeError(failure)
         return y
@@ -146,7 +142,7 @@ def test_forward_copy_is_optional(failure):
         graph = SimpleNamespace(idx=pool.save(Y.int()))
         links = SimpleNamespace(levels=1, to=pool.save(Y.int()))
         run = pool.solve(step)
-        args = dict(grid_size=None, targets=SimpleNamespace(levels=[state]))
+        args = dict(grid_size=None)
         if failure == 'invalid launch':
             with pytest.raises(RuntimeError, match=failure):
                 run(Y, graph, links, **args)
@@ -267,9 +263,9 @@ def test_preflight_copies_are_optional(monkeypatch, site):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-def test_streamed_patch_targets_trials_matches_change_after_rescaled():
-    """Verify PatchTargets.trials() matches PatchTargets.change() identically after rescaled()."""
-    from meridian._population import spectral_component_partition
+def test_streamed_patch_targets_trials_matches_change():
+    """Verify PatchTargets.trials() matches PatchTargets.change() identically."""
+    from meridian._bodies import hang_together, links_between
     from meridian._stream import Rows, Transfer
     from meridian._targets_cuda import PatchTargets
     from meridian.meridian import build_soft_barycenter_weights, density_tempered_seeding
@@ -280,7 +276,7 @@ def test_streamed_patch_targets_trials_matches_change_after_rescaled():
     X_gpu = torch.as_tensor(X_np, device=dev)
     mc, _, _ = density_tempered_seeding(X_gpu, n_landmarks=32, alpha=0.5, seed=0, n_lloyd=2)
     lm_idx, B_vals, lm_mass = build_soft_barycenter_weights(X_gpu, mc, k_soft=4)
-    levels = spectral_component_partition(None, None, None, lm_idx, len(X_gpu), 32, k_knn=15, out_dim=2, patch_w=torch.ones((32, 32), device=dev))
+    together = hang_together(links_between(torch.ones((32, 32), device=dev), len(X_gpu)), lm_mass)
     Y = torch.randn((len(X_gpu), 2), device=dev, generator=torch.Generator(device=dev).manual_seed(1))
     Z = torch.randn((32, 2), device=dev, generator=torch.Generator(device=dev).manual_seed(2))
     var = torch.rand(32, device=dev, generator=torch.Generator(device=dev).manual_seed(3)) + 0.1
@@ -289,10 +285,8 @@ def test_streamed_patch_targets_trials_matches_change_after_rescaled():
     with Transfer(dev) as pool:
         X_rows = Rows(pool, X_gpu.shape)
         X_rows[:] = X_gpu
-        pt = PatchTargets(X_rows, lm_idx, B_vals, 32, 0.25, levels)
+        pt = PatchTargets(X_rows, lm_idx, B_vals, 32, 0.25, together)
         pt(Y, Z, var, out)
-        pt.rescaled(2.25)
-        assert abs(pt.root - 1.5) < 1e-6
 
         row = torch.arange(0, 400, 2, device=dev, dtype=torch.int32)
         own = torch.arange(len(row), device=dev, dtype=torch.long) % 5

@@ -241,6 +241,24 @@ def materialize(saved):
         yield worker.submit(_expand, source, rows, shift, scale, reference)
 
 
+def on_device(rows, dev):
+    """The ordered rows of a fit on the device, however they were kept aside."""
+    if not xp.native():
+        return rows.to(dev)
+    from ._native.reference import Reference, resident, unpack_into
+
+    here = resident(rows, dev)
+    if here is not None:
+        return here
+    if not isinstance(rows, Reference):
+        return rows.to(dev)
+    out = xp.empty(rows.shape, device=dev)
+    if unpack_into(rows, out):
+        return out
+    del out
+    return rows.to(dev)
+
+
 def stage_rows(X, dev):
     """Keep a non-packable float32 upload for the full-precision fit."""
     result = _stage(X, dev, retain=xp.native())

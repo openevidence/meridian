@@ -72,23 +72,6 @@ template<class T,bool soft=false> static bool centers(const Call& a) {
     }
     return !invalid;
 }
-static void weighted(const Call& a) {
-    int n=a[0].rows(),k=a[1].cols();
-    auto x=a[0].read<float>(n),mass=a[2].read<float>(k);
-    auto ids=a[1].mat<int>(n,k);auto result=a[3].write<float>(n);
-    int invalid=0;
-    #pragma omp parallel for schedule(static) num_threads(a.threads) reduction(|:invalid)
-    for(int i=0;i<n;i++) {
-        int bad=0;
-        result[i]=contiguous_sum<float>(k,[&](int j){
-            int col=ids[I(i)*k+j];
-            if(U(col)>=U(n)) {bad=1; return 0.f;}
-            return x[col]*mass[j];
-        });
-        invalid|=bad;
-    }
-    if(invalid)throw std::invalid_argument("room index out of bounds");
-}
 static void moments(const Call& a){
     int n=a[0].rows(),m=a[2].rows();auto x=a[0].xy(n);auto piece=a[1].read<int>(n);
     auto counts=a[2].read<I>(m);auto center=a[3].out_xy(m);auto spread=a[4].write<float>(m);
@@ -118,8 +101,7 @@ static bool execute(Name name,const Call& a){
     if(name=="nearest_patch")return centers<float>(a);
     if(name=="soft_assign")return centers<float,true>(a);
     if(name=="center_prefix")return centers<double>(a);
-    if(name=="mean_value")weighted(a);
-    else if(name=="component_moments")moments(a);
+    if(name=="component_moments")moments(a);
     else if(name=="warp_input")project(a);
     else return false;
     return true;

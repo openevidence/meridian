@@ -4,6 +4,7 @@ from __future__ import annotations
 from . import _arrays as xp
 
 from ._edge_storage import _VIEWS, edges, outgoing, select
+from ._kernel import flat
 from ._opt_cuda import _launch_ex
 
 _LARGEST = 8192
@@ -11,7 +12,7 @@ _TRIES = 4
 _AT_ONCE = 1 << 20
 _JOIN = 16
 
-_SRC = _VIEWS + r"""
+_SRC = flat(_VIEWS + r"""
 __device__ __forceinline__ int root_of(int* parent, int i) {
     int p = parent[i];
     while (p != i) { const int g = parent[p]; if (g != p) parent[i] = g; i = p; p = g; }
@@ -44,11 +45,11 @@ extern "C" __global__ void flatten(int* parent, const int N) {
 }
 constexpr int TRIALS = PROPOSAL_COUNT;
 __device__ __forceinline__ void difference(float* e, const float2* next, float2 a, float2 b, float w, float width) {
-    float dx = a.x - b.x, dy = a.y - b.y, before = width + dx * dx + dy * dy;
+    float dx = a.x - b.x, dy = a.y - b.y, before = TAIL * width + dx * dx + dy * dy;
     #pragma unroll
     for (int j = 0; j < TRIALS; ++j) {
         float x = next[j].x - b.x, y = next[j].y - b.y;
-        e[j] += w * logf((width + x * x + y * y) / before);
+        e[j] += TAIL * w * logf((TAIL * width + x * x + y * y) / before);
     }
 }
 extern "C" __global__ void link_change(const float2* Y, const float2* step, const int* row, const int* piece,
@@ -95,7 +96,7 @@ extern "C" __global__ void link_change(const float2* Y, const float2* step, cons
         if (lane == a % 32) out[(long long)a * n + r] = rho * val;
     }
 }
-""".replace("PROPOSAL_COUNT", str(_TRIES)).replace("JOIN_TEAM", str(_JOIN))
+""".replace("PROPOSAL_COUNT", str(_TRIES)).replace("JOIN_TEAM", str(_JOIN)))
 
 
 def _run(name, tensors, scalars, n):
@@ -221,14 +222,14 @@ class Moves:
             change = xp.empty((_TRIES, n), device=dev)
             _run(b"link_change", (Y, steps, row32, piece, *edges(graph), *table, weight, kept, width2, change),
                  (n, graph.k, *shape, P, float(rho)), 32 * n)
-            push.prepare(Y, normalised=True)
+            push.prepare(Y, balanced=True)
             push.add_cost(A, row, steps, of, first, last, 1.0, 1.0, change)
             push.release()
             if scales is not None:
                 push.add_scales(Y, now, A, row, steps, of, first, last, change)
             values = None
             if self.order is not None:
-                self.order.locate_patches(Y)
+                self.order.prepare(Y)
                 values = self.order.targets.trials(A, steps, of, row32, self.order.z, self.order.v)
             if xp.native():
                 from ._native.motion import apply
@@ -276,7 +277,6 @@ class Moves:
                 steps[t:t + m] = (Y[target] + radius[:, None] * xp.stack([angle.cos(), angle.sin()], 2) - center) * has[t:t + m, :, None]
             del center, radius, angle, target, active
             change, part = xp.empty((_TRIES, n), device=dev), xp.empty(m * n, device=dev)
-            part_c = xp.empty(m * n, device=dev)
             rows, From = row.repeat(m), A.repeat(m, 1)
             rows32, block = rows.to(xp.int32), n * xp.arange(m, device=dev, dtype=xp.int32)[:, None]
             first, last = (ends[of] + block).view(-1), (ends[of + 1] + block).view(-1)
@@ -299,18 +299,14 @@ class Moves:
                     change[t] = rho * part.view(m, n)
             fields = [(push, 1.0, 1.0)] + ([] if scales is None else [(p, w, width) for p, (w, width) in zip(scales.pushes, now) if w > 0.0])
             for i, (p, w, width) in enumerate(fields):
-                p(Y / width, keep=True, normalised=i == 0)
-                ch_rows = p.charge[rows] if (i == 0 and p.charge is not None) else None
+                p.prepare(Y / width, balanced=i == 0)
+                own_weight = None if p.weight is None else p.weight[rows]
                 for t, B in places():
-                    if ch_rows is not None:
-                        _run(b"own_part_charged", (From, B, first, last, ch_rows, part, part_c), (m * n, width * width), m * n)
-                        change[t].add_(p.cost(B / width, rows, part, part_c).view(m, n), alpha=w)
-                    else:
-                        _run(b"own_part", (From, B, first, last, part), (m * n, width * width), m * n)
-                        change[t].add_(p.cost(B / width, rows, part).view(m, n), alpha=w)
+                    _run(b"own_part", (From, B, first, last, own_weight, part), (m * n, width * width), m * n)
+                    change[t].add_(p.cost(B / width, rows, part).view(m, n), alpha=w)
                 p.release()
             if self.order is not None:
-                self.order.locate_patches(Y)
+                self.order.prepare(Y)
                 if _host.available():
                     values = self.order.targets.trials(A, steps, of, row32, self.order.z, self.order.v)
                     change.addcmul_(share[of], values.mul_(self.order.w_row), value=0.5 * w_order)

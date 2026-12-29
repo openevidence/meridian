@@ -750,17 +750,25 @@ def test_smacof_scaffold_continuous_in_alpha_geo():
     X = np.vstack([c + rng.normal(size=(120, 20)) for c in centers]).astype(np.float32)
     i_p, j_p = rng.integers(0, len(X), 2000), rng.integers(0, len(X), 2000)
 
+    from meridian._targets_cuda import PatchTargets
     orig_geo = mm.compute_developable_macro_metric
     orig_ro = ar.optimize_all_rows
+    orig_dist = PatchTargets._input_distances
     cap = {}
 
     def spy_ro(Y, *a, **kw):
-        cap["Y_init"], cap["Bp_mat"] = Y.cpu().numpy().copy(), kw["patch_terms"][1].cpu().numpy().copy()
+        cap["Y_init"] = Y.cpu().numpy().copy()
         return orig_ro(Y, *a, **kw)
+
+    def spy_dist(self, *a):
+        dist, q = orig_dist(self, *a)
+        cap["target"] = dist(0)[0].numpy().copy()                                             # from every row to every patch
+        return dist, q
 
     def _run_at(seed: int, alpha_val: float):
         cap.clear()
         ar.optimize_all_rows = spy_ro
+        PatchTargets._input_distances = spy_dist
         if alpha_val > 0.0:
             def eps_geo(*a, **kw):
                 Dm, _, diag = orig_geo(*a, **kw)
@@ -774,10 +782,11 @@ def test_smacof_scaffold_continuous_in_alpha_geo():
         finally:
             mm.compute_developable_macro_metric = orig_geo
             ar.optimize_all_rows = orig_ro
+            PatchTargets._input_distances = orig_dist
         return Y, dict(cap)
 
     # Check BOTH alpha_geo = 1e-9 and 2e-6 across 3 seeds (42, 43, 44):
-    # (1) exact tensor continuity on scaffold Y_init & patch target Bp_mat (< 1e-5; catches step switches),
+    # (1) exact tensor continuity on scaffold Y_init & the distances asked of rows and patches (< 1e-5; catches step switches),
     # (2) embedding continuity min > 0.997 & mean > 0.9995 (vs 0.974 old SMACOF cliff & 0.994 old 1e-6 cliff).
     for alpha_val in (1e-9, 2e-6):
         sps = []
@@ -785,9 +794,9 @@ def test_smacof_scaffold_continuous_in_alpha_geo():
             Y0, c0 = _run_at(sd, 0.0)
             Ye, ce = _run_at(sd, alpha_val)
             y_init_diff = float(np.max(np.abs(c0["Y_init"] - ce["Y_init"])) / np.std(c0["Y_init"]))
-            bp_diff = float(np.max(np.abs(c0["Bp_mat"] - ce["Bp_mat"])))
+            tgt_diff = float(np.max(np.abs(c0["target"] - ce["target"])) / np.std(c0["target"]))
             assert y_init_diff < 1e-5 + 20 * alpha_val, f"Scaffold cliff at alpha_geo={alpha_val}, seed={sd}: Y_init diff={y_init_diff:.3e}"
-            assert bp_diff < 1e-5, f"Patch-target cliff at alpha_geo={alpha_val}, seed={sd}: Bp_mat diff={bp_diff:.3e}"
+            assert tgt_diff < 1e-5, f"Target cliff at alpha_geo={alpha_val}, seed={sd}: diff={tgt_diff:.3e}"
             d0 = np.linalg.norm(Y0[i_p] - Y0[j_p], axis=1)
             de = np.linalg.norm(Ye[i_p] - Ye[j_p], axis=1)
             sps.append(float(spearmanr(d0, de).statistic))

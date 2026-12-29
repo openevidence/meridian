@@ -1,19 +1,20 @@
 """Optimisation of a 2-D map: every row, at every size, under one law, on the CPU and with CUDA.
 
-Objective: the KL divergence between the neighbour affinities and the Cauchy similarities of the map, normalised patch by
-patch, so that groups need not all take the same room (see `PatchNormaliser`); the weighted sum of the KL divergences of the
-coarser scales (see `CoarseScales`); and the global-order terms, which correlate the distances between rows and patches.
+Objective: the KL divergence between the neighbour affinities and the similarities of the map (see `_kernel`), with weights by which
+every patch is pushed as much as it is held, as far as a cloud in the plane needs it (see `PatchBalance`); the weighted sum of the KL
+divergences of the coarser scales (see `CoarseScales`); and the global-order term, which correlates the distances between rows and
+patches, over the whole map and inside of every body (see `PatchTargets`).
 
-Schedule: the kernel at row i holds sum_j q_ij^2 rows, q = 1 / (1 + r^2); unlike sum_j q_ij this has no far-field part.
-The map starts small, under a kernel wide enough to put right what the start layout got wrong (see `linked_reach`), and grows
+Schedule: the kernel at row i holds sum_j K_ij / (1 + d_ij^2 / a) rows, those in a disc of radius 1 where the density is even.
+The patches are laid out first (see `ranked_distances` and `stress_layout`). The map starts small, under a kernel wide enough to put right what this layout got wrong (see `linked_reach`), and grows
 until the kernel holds half a neighbourhood, so that every scale is arranged once, while the kernel is as wide as that scale.
 The count follows a geometric path at the median row, so that a group which no growth can thin out does not drive it. All the while
 - the neighbours pull with their full weight. What they leave of the push is shared equally by the global-order force
   and by links as long as the kernel (see `FarLinks`), because neighbours are all short and cannot answer a wide kernel;
-- the global-order force places single rows as far as the kernel does not resolve the patches, and whole patches once it
-  does (see `GlobalOrder`);
+- the global-order force compares every row with all patches, and places it with its neighbours as far as it is one of them (see
+  `GlobalOrder`);
 - pieces of the map jump along their links to places where the objective is lower (see `Moves`).
-At the end the kernel stays as it is until the map has settled. The neighbours themselves are put in order afterwards (see `_ranks`).
+At the end the kernel stays as it is until the map has settled. The neighbours themselves are put in order afterwards (see `_order`).
 
 The kernels are written in CUDA; on the CPU their twins in `_kernels_cpu` run instead.
 """
@@ -21,17 +22,21 @@ from __future__ import annotations
 
 import math
 
+import numpy as np
+
 from . import _arrays as xp
 
+from ._kernel import A
 from ._moves import Moves
-from ._opt_cuda import _launch_ex, bary_moments_cuda, bary_reduce_cuda, bary_spread_cuda, patch_grad_2d_cuda
-from ._repulsion_cuda import CauchyRepulsion2D, PatchNormaliser, _SIZES, _transforms
+from ._opt_cuda import _launch_ex, bary_moments_cuda
+from ._repulsion_cuda import CauchyRepulsion2D, PatchBalance, _SIZES, _transforms
 from ._scales import CoarseScales
 
-_W_GLOBAL = 4.8        # weight of the row-to-patch term
-_W_PATCH = 1.5         # weight of the patch-to-patch term
+_LINK = 16.0 * (A - 1.0) / (A + 1.0)                                # mean square of the pull of a link, 4 sqrt(t) / (1 + t / a), over squared distances t with the density of the kernel, (a - 1) / a (1 + t / a)^-a
+_RANK = math.sqrt(A) / (4.0 * (math.sqrt(A) + 1.0) ** 2)             # and of the pull of a pair whose rank is off by its spread, sqrt(t) / (2 (t + 1)^(3 / 4)), for a = 3 / 2
+_W_GLOBAL = math.sqrt(_LINK / _RANK)                                 # weight of the row-to-patch term: such a pair pulls as much as a link
 _STAGES = 14           # n_epochs is the length of that many stages; in one of them the count falls by a factor 4
-_UPDATES = 5           # updates per stage, at least, of what changes slowly: the forces of the coarse scales and the normalisers of the push; twice as many of the global-order force
+_UPDATES = 5           # updates per stage, at least, of what changes slowly: the forces of the coarse scales; twice as many of the global-order force
 _MOMENTUM = 0.8        # of a step, what goes on in the next one
 
 _SRC = r"""
@@ -77,13 +82,12 @@ extern "C" __global__ void scheduled_step(float* __restrict__ Y, float* __restri
 
 def kernel_sources(N: int, k: int) -> list[tuple[str, bool]]:
     """Source and fast_math of the CUDA kernels behind a fit over N rows with k neighbours, and behind the places of new rows on its map."""
-    from . import _far_links, _graph_cuda, _map_tree, _moves, _opt_cuda, _place, _ranks, _repulsion_cuda, _targets_cuda
+    from . import _far_links, _graph_cuda, _map_tree, _moves, _opt_cuda, _order, _place, _repulsion_cuda, _targets_cuda
     from ._cuda import _SELECT
 
-    sizes, columns, _ = _ranks.ladder(N, k, min(4 * k, N - 1))
     fast = [_repulsion_cuda._SRC, _graph_cuda._SRC, _far_links._SRC, _targets_cuda._SRC, _SRC,
-            _opt_cuda._BARY_MOM_SRC, _opt_cuda._BARY_REDUCE_SRC, _opt_cuda._BARY_SPREAD_SRC, _opt_cuda._PATCH_GRAD_2D_SRC]
-    exact = [_repulsion_cuda._BOUNDARY, _graph_cuda._SEARCH, _far_links._SRC, _moves._SRC, _SELECT] + ([_ranks.source(sizes, columns), _map_tree.source(2)] if sizes else [])
+            _opt_cuda._BARY_MOM_SRC, _order.source(_order.width(min(k, N - 1)))]
+    exact = [_repulsion_cuda._BOUNDARY, _repulsion_cuda._WEIGHTS, _graph_cuda._SEARCH, _far_links._SRC, _moves._SRC, _SELECT, _map_tree.source(2)]
     return [(s, True) for s in fast] + [(s, False) for s in exact + _place.kernel_sources(N, min(k, N - 1))]
 
 
@@ -101,6 +105,28 @@ def _stress_update(z, WD, inverse, dest=None, *, cpu=False):
     if dest is None:
         return new
     dest.copy_(new)
+
+
+def ranked_distances(D, mass, part):
+    """The distances between patches that the order force asks for (see `PatchTargets`): the ranks among all pairs, as far as part goes. Two rows of an even disc are as far apart as their rank says.
+
+    A start layout with the distances of the data puts a group that is a thousand times as far out as all others there, and no rank would call it back: beyond the rim every place is as good. part: a number, or one for
+    every pair: none for flat data and for sheets, whose distances themselves can be kept. The two are mixed in the logarithm. In a sum the hundredth part of such a distance would still be the largest number.
+    """
+    d, m, part = (np.asarray(x.double().cpu().numpy() if isinstance(x, xp.Tensor) else x, np.float64) for x in (D, mass, part))
+    if len(d) < 3:
+        return D
+    i, j = np.triu_indices(len(d), 1)
+    value, of = np.unique(d[i, j], return_inverse=True)                                       # equal distances have the same rank
+    each = np.bincount(of, np.maximum(m[i], 1e-9) * np.maximum(m[j], 1e-9))
+    rank = (np.cumsum(each) - 0.5 * each) / each.sum()
+    s = np.linspace(0.0, 2.0, 4097)                                                           # so many pairs of an even disc of radius 1 are closer than s
+    closer = 1.0 + (2.0 * (s * s - 1.0) * np.arccos(s / 2.0) - s * (1.0 + s * s / 2.0) * np.sqrt(1.0 - s * s / 4.0)) / np.pi
+    closer = np.maximum.accumulate(closer.clip(0.0, 1.0))
+    unit = np.interp(0.5, rank, value) / np.interp(0.5, closer, s)
+    asked = np.zeros_like(d)
+    asked[i, j] = asked[j, i] = unit * np.interp(rank, closer, s)[of]
+    return xp.from_numpy(d ** (1.0 - part) * asked ** part).to(D.device, D.dtype)
 
 
 @xp.no_grad()
@@ -163,26 +189,6 @@ def stress_layout(D, mass, Z, charts=(), n_iter: int = 200):
     return z.to(like)
 
 
-def typical_group(levels, patch, n_patch: int) -> float:
-    """Number of rows in the group of the median row.
-
-    Groups come from the partition behind the global-order term, which cuts the patch graph at its weak links with
-    weights between 0 (no cut) and 1 (no link). What it leaves over belongs to the whole map.
-    """
-    N, dev = len(patch), patch.device
-    rows = xp.bincount(patch, minlength=n_patch).double()
-    rest, size = xp.ones(n_patch, device=dev, dtype=xp.float64), xp.zeros(n_patch, device=dev, dtype=xp.float64)
-    for lv in levels[1:]:
-        group = lv["cl"].long()
-        on, group = group >= 0, group.clamp_min(0)
-        total = xp.zeros(int(lv["n_comp"]), device=dev, dtype=xp.float64)
-        weight = lv["comp_w"].double() / (total.index_add(0, group[on], rows[on]) / N).clamp_min(1e-30).sqrt().sqrt()  # without the size factor of the global-order term
-        w = xp.where(on, weight[group], xp.zeros_like(rest))
-        size += w * total.index_add(0, group, rows * (w > 0.0))[group]
-        rest -= w
-    return float((size + rest.clamp_min(0.0) * N).float()[patch].median())
-
-
 def linked_reach(between, patch, Z) -> float:
     """Rows that lie as near to a patch, on the start layout Z of the patches, as one that it is linked with: geometric mean over the links.
 
@@ -199,24 +205,31 @@ def linked_reach(between, patch, Z) -> float:
 
 
 class GlobalOrder:
-    """Correlation between the distances of the input and those of the map, row to patch and patch to patch.
+    """Correlation between the distances of the input and those of the map, from rows to patches (see `PatchTargets`).
 
-    The force on a row is own * (its own force) + (1 - own) * (mean force of its patch). With a kernel that holds `count` rows
-    and M rows per patch, own = count / (count + M): under a wide kernel rows are placed one by one, and a
-    patch the kernel resolves is moved as a whole, its inside being left to the neighbours.
+    What a row says in this about its own place, beside its neighbours, is mostly the noise of its measurement, and would tie every row to a place of its own. So a neighbourhood is placed as one: the force on a row is
+    the mean of those on itself and on its k nearest rows, which leaves the places among these to their links. Neighbourhoods overlap, so that nothing parts between them, as patches moved as wholes would at their
+    borders. A row feels its own force as well, own of it, all under a wide kernel (see `own`).
+
+    But a row is placed with its neighbours only as far as it is one of them. The nearest rows of an outlying one lie in the middle, and are not placed as it is. And what moves a row that has strayed on the map must
+    depend on where it is: the force of its neighbours alone would push it on for good. Let d be the difference between its force and the mean of theirs, and V their variance. If it is one of them, d^2 is V (1 + 1 / k)
+    in the mean. So it keeps the share 1 - V (1 + 1 / k) / d^2 of its own force, if that is positive: what a single measurement is worth beside the mean of others like it.
     """
 
-    def __init__(self, targets, lm_idx, B_vals, lm_mass, patch_terms, gamma: float, projection=None):
-        self.projection = projection
+    def __init__(self, targets, graph, lm_idx, B_vals, lm_mass, gamma: float, projection=None):
+        self.projection, self.graph = projection, graph
         M, dev = len(lm_mass), lm_mass.device
-        self.targets, self.idx, self.B, self.terms = targets, lm_idx, B_vals, patch_terms
-        self.w_row, self.w_patch = _W_GLOBAL * float(gamma), _W_PATCH * float(gamma)
+        self.targets, self.idx, self.B = targets, lm_idx, B_vals
+        self.w_row = _W_GLOBAL * float(gamma)
         self.rows_per_patch = len(lm_idx) / M
         self.inv_mass = (1.0 / lm_mass.clamp_min(1e-8)).contiguous()
-        self.z, self.g_patch, self.v = xp.empty((M, 2), device=dev), xp.empty((M, 2), device=dev), xp.empty(M, device=dev)
-        self.moments, self.sums = xp.empty((M, 4), device=dev, dtype=xp.float64), xp.empty(3, device=dev, dtype=xp.float64)
+        self.z, self.v = xp.empty((M, 2), device=dev), xp.empty(M, device=dev)
+        self.moments = xp.empty((M, 4), device=dev, dtype=xp.float64)
+        self.single = xp.empty((len(lm_idx), 2), device=dev)                                      # the force on every row by itself
 
     def own(self, count: float) -> float:
+        """The part of its say in the order that a row keeps for itself: all of it under a wide kernel; under one that resolves the patches, what it is worth beside the others of its patch. The same for one that jumps (see
+        `Moves`)."""
         return count / (count + self.rows_per_patch)
 
     def locate_patches(self, Y, step: int = 1 << 20) -> None:
@@ -236,32 +249,19 @@ class GlobalOrder:
         self.z.copy_(c[:, :2])
         self.v.copy_((c[:, 2] - c[:, :2].square().sum(1)).clamp_min(0.0))
 
-    def __call__(self, Y, out, count: float, *, slots=None):
-        """Writes the force on every row into out."""
-        own = self.own(count)
+    def prepare(self, Y) -> None:
+        """What the price of a jump needs to know of the map: where the patches are, and how far apart pairs of any rank usually are."""
         self.locate_patches(Y)
-        if slots is not None:
-            self.targets(Y, self.z, self.v, out, slots=slots)
-        else:
-            self.targets(Y, self.z, self.v, out)
-        if self.projection is not None:
-            self.projection.average(out, self.inv_mass, self.g_patch)
-            self.projection.spread(self.g_patch, out, own, 1.0 - own, slots)
-            ok = True
-        else:
-            ok = bary_reduce_cuda(out, self.idx, self.B, self.inv_mass, self.g_patch) is not None
-            ok = ok and bary_spread_cuda(self.g_patch, self.idx, self.B, out, alpha_self=own, alpha_spread=1.0 - own)
+        self.targets.measure(Y, self.z, self.v)
+
+    def __call__(self, Y, out, own):
+        """Writes the force on every row into out. own: see `own`; a number or a tensor of one."""
+        self.locate_patches(Y)
+        self.targets(Y, self.z, self.v, self.single)
+        self.graph.among(self.single, own, out)
         from . import _host
         if out.is_cuda or not _host.run("scale_centered", (out,), (self.w_row,)):
             out.sub_(out.mean(0, keepdim=True)).mul_(self.w_row)
-        if self.terms is not None:
-            ok = ok and patch_grad_2d_cuda(self.z, *self.terms, self.sums, self.g_patch)
-            if self.projection is not None:
-                self.projection.spread(self.g_patch, out, 1.0, self.w_patch)
-            else:
-                ok = ok and bary_spread_cuda(self.g_patch, self.idx, self.B, out, alpha_self=1.0, alpha_spread=self.w_patch)
-        if not ok:
-            raise RuntimeError("CUDA kernel launch failed")
         return out
 
     def change(self, A, B, row):
@@ -296,29 +296,30 @@ def _schedule(links, end, begin, n_unfold, n_settle, often, pause):
 
 
 @xp.no_grad()
-def optimize_all_rows(Y, graph, links, *, widest, between, lm_idx, B_vals, lm_mass, targets, patch_terms, gamma, n_epochs, seed, grid_size=None, length=None):
+def optimize_all_rows(Y, graph, links, *, widest, between, together, apart, lm_idx, B_vals, lm_mass, targets, gamma, n_epochs, seed, grid_size=None, length=None):
     """Return the optimised (N, 2) map. Y: start map; graph: SharedNeighborGraph; links: FarLinks; widest: rows that the first kernel holds; between:
-    sums of the affinities between patches; targets: PatchTargets or None; length: number of epochs of the whole run, instead of n_epochs for _STAGES
-    stages."""
+    the links between the patches; together: how much these hang together (both: see `_bodies`); apart: their distances in the data; targets: PatchTargets
+    or None; length: number of epochs of the whole run, instead of n_epochs for _STAGES stages."""
     N, dev = len(Y), Y.device
     projection = None
     if dev.type == "cuda":
         from ._patch_reduce import Projection
         projection = Projection(lm_idx, B_vals, len(lm_mass))
-    normaliser = PatchNormaliser(lm_idx, B_vals, between, projection)
+    held = graph.row_mass() * N
+    balance = PatchBalance(lm_idx, B_vals, between, held, together, apart, projection)
     direct = grid_size is None and dev.type == "cuda" and xp.native() and N * N <= _transforms(_SIZES["cuda"][0], "cuda")
     if direct:
         # Compare a complete N by N pass with the least possible work
         # in five transforms. Never replace an explicitly requested grid.
         from ._native.direct import Direct
-        push = Direct(N, dev, normaliser)
+        push = Direct(N, dev, balance)
     else:
-        push = CauchyRepulsion2D(N, dev, grid_size, normaliser)
+        push = CauchyRepulsion2D(N, dev, grid_size, balance)
     scales = CoarseScales(links, push, grid_size) if links.levels > 0 else None
-    order = GlobalOrder(targets, lm_idx, B_vals, lm_mass, patch_terms, gamma, projection) if targets is not None and gamma > 0.0 else None
+    order = GlobalOrder(targets, graph, lm_idx, B_vals, lm_mass, gamma, projection) if targets is not None and gamma > 0.0 else None
     moves = Moves(graph, links, order, seed=seed)
     Y = Y - Y.mean(0, keepdim=True)
-    near, vel, gains, near_mass = xp.empty_like(Y), xp.zeros_like(Y), xp.ones_like(Y), (graph.row_mass() * N).clamp_min(1.0)
+    near, vel, gains, near_mass = xp.empty_like(Y), xp.zeros_like(Y), xp.ones_like(Y), held.clamp_min(1.0)
     far, far_mass = (xp.empty_like(Y), xp.empty_like(near_mass)) if links.levels > 0 else (None, None)
     slow, slowed = (xp.empty_like(Y), 1.0) if scales is not None else (None, 0.0)                # a force that is not renewed in every epoch, and by how much the map has shrunk it since
     ordered, aged = (xp.empty_like(Y), 1.0) if order is not None else (None, 0.0)
@@ -353,10 +354,10 @@ def optimize_all_rows(Y, graph, links, *, widest, between, lm_idx, B_vals, lm_ma
         if scales is not None and renew:
             scales(Y, target, slow)
             slowed = 1.0
-        rep, Z = push(Y, count=True, renew=renew)
+        rep, Z = push(Y, count=True)
         graph.attract(Y, near)
         if order is not None and refresh:
-            order(Y, ordered, target)
+            order(Y, ordered, order.own(target))
             aged = 1.0
         linked = sum(match) > 0.0
         if linked:
@@ -384,8 +385,6 @@ def optimize_all_rows(Y, graph, links, *, widest, between, lm_idx, B_vals, lm_ma
         _run(b"step", (Y, vel, gains, rep, near, near_mass, far if linked else None, far_mass if linked else None, ordered, slow),
              (N, rho, mu, w_order * aged, slowed, stable, lr, _MOMENTUM, grown, x0 / N, y0 / N), N)
         slowed, aged = slowed / grown, aged / grown
-        if order is not None:
-            targets.rescaled(grown)
         if move:                         # the last rows to move need some epochs to settle
             moves(Y, vel, push, scales, count, rho, [mu / rho * w for w in match], w_order)
     return Y - Y.mean(0, keepdim=True)

@@ -28,8 +28,8 @@ def _groups(n, d=12, k=8, seed=0):
 # 4-byte packed targets, compressed edges, warp-reduced projections, and ticket-screened search) are
 # verified directly against fp64 mathematical references in tests/test_full_row_operators.py.
 WRITES = {
-    b"far_on_all": (2, 3, 4, 6, 7), b"all_on_far": (3, 4, 5, 7, 8), b"balance": (5,), b"step": (0, 1, 2), b"flatten": (0,),
-    b"component_sums": (2,), b"regress": (2,), b"patch_stats_2d": (3,), b"patch_grad_2d": (5,),
+    b"far_on_all": (2, 3, 4), b"all_on_far": (3, 4, 5), b"balance": (5,), b"step": (0, 1, 2), b"flatten": (0,),
+    b"order_curve": (2,),
     b"shared_neighbours": (2,), b"symmetrise": (2, 3),
 }
 
@@ -79,7 +79,7 @@ def test_every_kernel_agrees_with_its_twin(grid, monkeypatch):
         slow_s = torch.randn((ns, 2), device="cuda", generator=rng_s)
         both(_allrows._SRC, b"step", (Y_s, vel_s, gains_s, rep_s, near_s, nm_s, far_s, fm_s, ord_s, slow_s),
              (ns, 0.8, 0.2, 0.3, 0.1, 6.0, 40.0, 0.8, 1.02, 0.01, -0.02), (ns + 255) // 256, 256, fast_math=True)
-    assert {b"balance", b"step", b"patch_pull", b"regress", b"link_change", b"attract_far"} <= set(seen)
+    assert {b"balance", b"step", b"patch_pull", b"order_curve", b"link_change", b"attract_far"} <= set(seen)
     assert grid is None or {b"spread", b"compact", b"gather_value", b"trials"} <= set(seen)
     print(sorted((round(v, 9), k) for k, v in worst.items())[-8:])
     assert max(worst.values()) < 1e-3, sorted((v, k) for k, v in worst.items())[-5:]
@@ -117,6 +117,7 @@ def test_fits_call_every_kernel_with_the_types_that_it_declares(monkeypatch):
     """Exercise the JIT explicitly, even with the optional CPU extension installed."""
     from meridian import _host
     from meridian._kernels_cpu import _needed
+    from meridian._repulsion_cuda import CauchyRepulsion2D
     monkeypatch.setattr(_host, "_accelerator", None)
     rng = np.random.default_rng(0)
     t = 1.5 * np.pi * (1 + 2 * rng.random(2000))
@@ -124,7 +125,9 @@ def test_fits_call_every_kernel_with_the_types_that_it_declares(monkeypatch):
     far[0] = 1000.0
     for X in (_groups(30, d=3), _groups(1500), far, np.c_[t * np.cos(t), 21 * rng.random(2000), t * np.sin(t)].astype(np.float32)):
         MERIDIAN(device="cpu", seed=0).fit(X)
-    MERIDIAN(device="cpu", seed=0, grid_size=512).fit(far)
+    Y = MERIDIAN(device="cpu", seed=0, grid_size=512).fit_transform(far)
+    Y[0] = 1e5                                                                               # no fit leaves a row that far out
+    CauchyRepulsion2D(len(Y), torch.device("cpu"), grid_size=512)(torch.as_tensor(Y))
     used = {name: (kernel.signatures, kinds) for name, (kernel, kinds) in _needed().items() if kernel.signatures and kernel.py_func.__module__.endswith("_kernels_cpu")}
     assert {"spread", "near_pairs", "potential_at", "finish", "balance", "step", "team_mates", "attract_far", "link_change", "far_on_all"} <= set(used)
     assert all(signatures == [kinds] for signatures, kinds in used.values()), {k: v for k, v in used.items() if v[0] != [v[1]]}
@@ -133,10 +136,10 @@ def test_fits_call_every_kernel_with_the_types_that_it_declares(monkeypatch):
 AHEAD = """
 import os, sys, meridian._kernels_cpu as K
 every = K._needed()
-few = {name: every[name] for name in ("regress", "flatten", "symmetrise", "sort_cells")}
+few = {name: every[name] for name in ("flatten", "sort_cells", "bary_mom_fin", "symmetrise")}
 K._needed = lambda: few
 sys.executable = sys.argv[1]
-busy = os.path.join(few["regress"][0].stats.cache_path, "meridian.compiling")
+busy = os.path.join(few["flatten"][0].stats.cache_path, "meridian.compiling")
 if sys.argv[3] == "busy":
     os.makedirs(os.path.dirname(busy), exist_ok=True)
     open(busy, "w").close()

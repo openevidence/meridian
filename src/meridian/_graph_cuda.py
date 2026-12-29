@@ -639,7 +639,7 @@ class SharedNeighborGraph:
         self.N, self.k, self.idx = N, k, idx
         self._out = self._in = (None, None)
         self._held = None
-        kl = min(int(k_local), k)
+        self.near = kl = min(int(k_local), k)
         if dev.type == "cuda":
             from ._calibrate_cuda import affinities
             self.p, self.sigma = affinities(idx, dist, kl, step, reuse_distances)
@@ -657,7 +657,7 @@ class SharedNeighborGraph:
         graph.N, graph.k = idx.shape
         if not 1 <= k_local <= graph.k <= MAX_SHELL:
             raise ValueError("Invalid CUDA neighbour count")
-        graph.idx = idx
+        graph.idx, graph.near = idx, int(k_local)
         graph._out = graph._in = (None, None)
         graph._held = None
         graph.p = stream_affinities(idx, dist, k_local, pool)
@@ -779,6 +779,14 @@ class SharedNeighborGraph:
         top = xp.cat([_decode(codes(a)).amax(1) for a in range(0, self.N, step)])
         self._held = max(float((self._sum(2) / top.double().square().clamp_min(1e-30)).median()), 1.0)
         return self._held
+
+    def among(self, force: xp.Tensor, own, out: xp.Tensor) -> xp.Tensor:
+        """The mean of a force over every row and the rows nearest to it, as many as it has neighbours, into out. Of its own force a row keeps the part own, a number or a tensor of one, and more the less it is one of them (see `GlobalOrder`)."""
+        if force.device.type == "cuda":
+            from ._edge_storage import among
+            return among(self, force, own if isinstance(own, xp.Tensor) else xp.full((1,), own, device=force.device, dtype=xp.float32), out)
+        self._run(b"among", (force, self.idx, out), (self.N, self.k, self.near, float(own)), (self.N + 255) // 256, 256)
+        return out
 
     def attract(self, Y: xp.Tensor, out: xp.Tensor) -> xp.Tensor:
         """Gradient 4 sum_j p_ij (y_i - y_j) q_ij into out."""

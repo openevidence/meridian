@@ -8,7 +8,18 @@ from meridian._opt_cuda import _get_driver
 
 
 def _kernel_cpu(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
-    return (1.0 + (a.double()[:, None] - b.double()).square().sum(2)).reciprocal()
+    """The Cauchy density of a plane, (1 + d^2 / a)^-a with a = 3 / 2."""
+    return (1.0 + (a.double()[:, None] - b.double()).square().sum(2) / 1.5) ** -1.5
+
+
+class _Given:
+    """Weights of the rows that no epoch changes."""
+
+    def __init__(self, weight: torch.Tensor):
+        self.weight = weight
+
+    def update(self, load, count, total):
+        pass
 
 
 def test_cpu_trial_keeps_sources_outside_mesh():
@@ -20,27 +31,22 @@ def test_cpu_trial_keeps_sources_outside_mesh():
     y[:16, 0] += 80.0
     c = torch.ones(n)
     c[:16] = 1.0e5
-    p = CauchyRepulsion2D(n, torch.device("cpu"), 64, normaliser=object())
-    p.charge = c.clone()
-    p.renewed = torch.tensor([1.0], dtype=torch.float64)
-    p.before = torch.tensor([1.0], dtype=torch.float64)
-    p.pot_c = torch.empty_like(c)
-    p.grad_c = torch.empty_like(y)
+    p = CauchyRepulsion2D(n, torch.device("cpu"), 64, _Given(c))
     p(y, keep=True)
     assert p.fringe is not None and len(p.fringe) == 16
     row = torch.arange(16, 160)
     q = -y[row]
-    own = -1.0 / (1.0 + (q - y[row]).square().sum(1))
+    own = -c[row] * _kernel_cpu(q, y[row]).diagonal().float()
     cost = p.cost(q, row, own).double()
     diff = _kernel_cpu(q, y) - _kernel_cpu(y[row], y)
     diff[torch.arange(len(row)), row] = 0.0
-    ref = (diff * (c[row, None].double() + c[None]) / 2.0).sum(1)
+    ref = n / p.Z * c[row].double() * (diff * c.double()).sum(1)
     assert float((cost - ref).norm()) < 0.01 * float(ref.norm())
 
 
-def test_cpu_piece_drops_each_moving_partner_at_its_own_charge():
-    """CPU own_part + cost() removes each moving partner at its own charge (Bug Fix 2 on CPU)."""
-    from meridian._kernels_cpu import own_part_charged
+def test_cpu_piece_drops_each_moving_partner_at_its_own_weight():
+    """CPU own_part + cost() removes each moving partner at its own weight (Bug Fix 2 on CPU)."""
+    from meridian._kernels_cpu import own_part
     from meridian._repulsion_cuda import CauchyRepulsion2D
     g = torch.Generator(device="cpu").manual_seed(236)
     n, group = 512, 16
@@ -55,20 +61,13 @@ def test_cpu_piece_drops_each_moving_partner_at_its_own_charge():
     c[row[::group]] = 4.0
     shift = (torch.rand(int(piece[-1]) + 1, 2, generator=g) - 0.5) * 4.0
     b = (a + shift[piece]).contiguous()
-    p = CauchyRepulsion2D(n, torch.device("cpu"), 64, normaliser=object())
-    p.charge = c.clone()
-    p.renewed = torch.tensor([1.0], dtype=torch.float64)
-    p.before = torch.tensor([1.0], dtype=torch.float64)
-    p.pot_c = torch.empty_like(c)
-    p.grad_c = torch.empty_like(y)
+    p = CauchyRepulsion2D(n, torch.device("cpu"), 64, _Given(c))
     p(y, keep=True)
     own = torch.empty(n)
-    own_c = torch.empty(n)
-    own_part_charged(a.numpy(), b.numpy(), first.numpy(), last.numpy(), c[row].numpy(), own.numpy(), own_c.numpy(), n, np.float32(1.0))
-    cost = p.cost(b, row, own, own_c).double()
+    own_part(a.numpy(), b.numpy(), first.numpy(), last.numpy(), c[row].numpy(), own.numpy(), n, np.float32(1.0))
+    cost = p.cost(b, row, own).double()
     keep = piece[:, None] != piece[None]
-    weight = (c[row, None].double() + c[row][None]) / 2.0
-    ref = (weight * (_kernel_cpu(b, a) - _kernel_cpu(a, a)) * keep).sum(1)
+    ref = n / p.Z * c[row].double() * ((_kernel_cpu(b, a) - _kernel_cpu(a, a)) * keep * c[row].double()).sum(1)
     assert float((cost - ref).norm()) < 0.01 * float(ref.norm())
 
 

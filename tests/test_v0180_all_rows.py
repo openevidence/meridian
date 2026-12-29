@@ -1,4 +1,5 @@
 """Two-dimensional fits optimise every row under one law, on the CPU and on CUDA."""
+import copy
 import math
 
 import numpy as np
@@ -19,6 +20,11 @@ def _has_cuda() -> bool:
 
 cuda = pytest.mark.skipif(not _has_cuda(), reason="needs a CUDA device and cuda-bindings")
 devices = pytest.mark.parametrize("dev", ["cpu", pytest.param("cuda", marks=cuda)])
+
+
+def _similar(d2, width=1.0):
+    """The Cauchy density of a plane, (1 + d^2 / a)^-a with a = 3 / 2, at squared distances."""
+    return (1.0 + d2 / (1.5 * width**2)) ** -1.5
 
 
 def _blobs(n=3000, d=12, seed=0, gap=9.0):
@@ -84,6 +90,68 @@ def test_stress_layout_orders_the_inside_of_separate_groups():
     assert _order(Z.numpy(), y, U).min() > 0.95
 
 
+def test_the_start_layout_asks_for_ranks():
+    """Two patches are to be as far apart as pairs of the same rank in an even disc, counted by the rows of the patches. Of flat data the distances themselves are kept."""
+    from meridian._allrows import ranked_distances
+    r = np.random.default_rng(0)
+    place = r.standard_normal((40, 6))
+    place[:3] *= 1e4
+    D, mass = torch.cdist(torch.as_tensor(place), torch.as_tensor(place)), torch.as_tensor(r.integers(1, 50, 40).astype(float))
+    i, j = np.triu_indices(40, 1)
+    order = np.argsort(D.numpy()[i, j])
+    d, w, asked = D.numpy()[i, j][order], (mass.numpy()[i] * mass.numpy()[j])[order], ranked_distances(D, mass, 1.0).numpy()[i, j][order]
+    turn, reach = 2 * np.pi * r.random((2, 2_000_000)), np.sqrt(r.random((2, 2_000_000)))
+    disc = np.hypot(*(reach[0] * f(turn[0]) - reach[1] * f(turn[1]) for f in (np.cos, np.sin)))
+    share = (w.cumsum() - w / 2) / w.sum()
+    want = np.quantile(disc, share) / np.median(disc)
+    assert np.abs(asked / np.interp(0.5, share, d) - want).max() < 5e-3
+    assert d.max() > 1000 * np.median(d) and asked.max() < 3 * np.median(asked)
+    assert torch.equal(ranked_distances(D, mass, 0.0), D) and torch.allclose(ranked_distances(D, mass, 0.3), D ** 0.7 * ranked_distances(D, mass, 1.0) ** 0.3)
+    nearly = ranked_distances(D, mass, 0.99).numpy()[i, j]                                     # of a sum the hundredth part would still be the largest number
+    assert nearly.max() < 3 * np.median(nearly)
+    alike = ranked_distances(torch.ones(5, 5).fill_diagonal_(0.0), torch.ones(5), 1.0)
+    assert float((alike - torch.ones(5, 5).fill_diagonal_(0.0)).abs().max()) < 1e-6
+
+
+@devices
+@pytest.mark.parametrize("kind", ["a group", "a large group", "ten groups", "very far", "heavy tails"])
+def test_rows_far_from_all_others_lie_at_the_rim(kind, dev):
+    """Their rank says farther than all, and no more. They are the only pairs at their distance: by these alone they would be right wherever they are."""
+    r = np.random.default_rng(1)
+    if kind != "heavy tails":
+        groups, rows, scale = {"a group": (1, 30, 1e4), "a large group": (1, 300, 1e4), "ten groups": (10, 30, 1e4), "very far": (1, 30, 1e6)}[kind]
+        X, _ = _blobs(6000, d=20)
+        X[:groups * rows] = scale * (np.repeat(r.choice([-1.0, 1.0], (groups, 20)), rows, 0) + 0.01 * r.standard_normal((groups * rows, 20)))
+    else:
+        X = np.exp(2.5 * r.standard_normal((5000, 20))).astype(np.float32)
+    for seed in range(3):
+        Y = MERIDIAN(device=dev, seed=seed).fit_transform(X)
+        far = np.linalg.norm(Y - np.median(Y, 0), axis=1)
+        assert far.max() < 10 * np.quantile(far, 0.9)
+
+
+@devices
+def test_the_rows_of_a_small_group_keep_their_order(dev, monkeypatch):
+    """Among all pairs those inside of a group of 700 rows hardly differ. Compared with the patches of their own body as well, more of their order is kept."""
+    from scipy.spatial.distance import pdist
+    from scipy.stats import spearmanr
+    from meridian._targets_cuda import PatchTargets
+    r = np.random.default_rng(0)
+    U = r.standard_normal((9, 700, 3))
+    X = (U + 25.0 * r.standard_normal((9, 1, 3))).reshape(-1, 3).astype(np.float32)
+
+    def kept():
+        Y = MERIDIAN(device=dev, seed=0).fit_transform(X).reshape(9, 700, 2)
+        return np.mean([spearmanr(pdist(u), pdist(y)).statistic for u, y in zip(U, Y)])
+    both, start = kept(), PatchTargets.__init__
+
+    def alone(self, *args, **kwargs):
+        start(self, *args, **kwargs)
+        self.share.zero_()
+    monkeypatch.setattr(PatchTargets, "__init__", alone)
+    assert both > 0.68 and both > kept() + 0.02
+
+
 @devices
 @pytest.mark.parametrize("n_neighbors", [5, 30, 60])
 def test_other_neighbour_counts_fit(n_neighbors, dev):
@@ -117,7 +185,7 @@ def test_patch_positions_do_not_depend_on_the_path(monkeypatch, dev):
     for kernel in (True, False):
         if not kernel:
             monkeypatch.setattr(_allrows, "bary_moments_cuda", lambda *a, **k: False)
-        o = _allrows.GlobalOrder(None, idx, B, mass, None, 1.0)
+        o = _allrows.GlobalOrder(None, None, idx, B, mass, 1.0)
         o.locate_patches(Y)
         out.append((o.z.clone(), o.v.clone()))
     assert torch.allclose(out[0][0], out[1][0], rtol=1e-5, atol=1e-4) and torch.allclose(out[0][1], out[1][1], rtol=1e-4)
@@ -195,7 +263,6 @@ def test_probe_knn_keeps_its_precision_far_from_the_origin(dev):
 @cuda
 def test_shared_neighbour_graph_matches_reference():
     from meridian._graph_cuda import SharedNeighborGraph, probe_knn
-    from meridian._opt_cuda import CudaAttraction
     X = torch.as_tensor(_blobs(5000)[0], device="cuda")
     _, idx, dist, *_ = probe_knn(X, 60, seed=0)
     src, dst, w, sigma = calibrate_hybrid_affinities(idx.long(), dist, k_local=15)
@@ -203,9 +270,9 @@ def test_shared_neighbour_graph_matches_reference():
     assert len(src) == idx.numel() + len(G.rev)
     assert torch.allclose(sigma, G.sigma)
     Y = 5 * torch.randn(5000, 2, device="cuda")
-    a, b = torch.empty_like(Y), torch.empty_like(Y)
-    CudaAttraction(5000, src, dst, w)(Y, 4.0, a, 0.0)
-    G.attract(Y, b)
+    d = (Y[src] - Y[dst]).double()
+    a = torch.zeros(5000, 2, device="cuda", dtype=torch.float64).index_add_(0, src, (4.0 * w.double() / (1.0 + d.square().sum(1) / 1.5))[:, None] * d)
+    b = G.attract(Y, torch.empty_like(Y))
     assert float((a - b).norm() / a.norm()) < 1e-4
     mass = torch.zeros(5000, device="cuda", dtype=torch.float64).index_add_(0, src, w.double())
     assert torch.allclose(G.row_mass().double(), mass, rtol=1e-3)
@@ -224,9 +291,10 @@ def test_repulsion_matches_direct_sum_at_every_map_size(scale, far, grid, dev):
     Y[:far] *= 200.0
     R = CauchyRepulsion2D(6000, Y.device, grid)
     d = Y.double()[:, None] - Y.double()[None]
-    q = 1.0 / (1.0 + d.square().sum(2))
-    z, held = float(q.sum()) - 6000, q.square().sum(1) - 1.0
-    ref = -(4.0 / z) * (q.square()[:, :, None] * d).sum(1)
+    d2 = d.square().sum(2)
+    q = _similar(d2) / (1.0 + d2 / 1.5)
+    z, held = float(_similar(d2).sum()) - 6000, q.sum(1) - 1.0
+    ref = -(4.0 / z) * (q[:, :, None] * d).sum(1)
     for _ in range(2):                                                              # the second call finds the arrays of the first
         rep, Z = R(Y.contiguous(), count=True)
         assert grid is None or (R.G == 512 and (not far or R.max_far >= 40 or R.h < 2.0 * scale))            # far rows leave the mesh when it would be crowded
@@ -273,16 +341,20 @@ def test_the_choice_of_a_mesh_takes_the_least_time():
     for shift, scale in ((0.0, 1.0), (4000.0, 1.0), (4000.0, 40.0), (0.0, 1000.0)):
         P = (scale * Y + shift * (torch.arange(120_000, device="cuda") < 60_000)[:, None]).contiguous()
         lo, hi = P.amin(0).tolist(), P.amax(0).tolist()
-        times = {}
-        for G in (1024, 2048, 4096):
+        times, pairs = {}, {}
+        for G in (1024, 2048, 4096, 8192):
             R = CauchyRepulsion2D(len(P), P.device, G)
             R._set_mesh(G)
             R._set_box(lo, hi, 0)
-            times[G] = _transforms(G, "cuda") + 4 * _START["cuda"] + R._direct_pairs(P, R.nobody)
+            pairs[G] = R._direct_pairs(P, R.nobody)
+            times[G] = _transforms(G, "cuda") + 4 * _START["cuda"] + pairs[G]
+        best = min((1024, 2048, 4096), key=times.get)
+        while pairs[best] > max(2e10, 32768 * len(P)):                                        # too many for one launch: a finer mesh has fewer
+            best *= 2
         R = CauchyRepulsion2D(len(P), P.device)
         R(P)
         sizes.add(R.G)
-        assert R.G == min(times, key=times.get)
+        assert R.G == best
     assert len(sizes) > 1
 
 
@@ -297,31 +369,129 @@ def test_the_intrinsic_dimension_does_not_depend_on_the_blocks(masked):
     assert np.allclose(whole, blocks, rtol=1e-5)
 
 
-@cuda
-@pytest.mark.parametrize("X", [_blobs(gap=60.0)[0], _swiss()], ids=["separate blobs", "swiss"])
-def test_byte_targets_match_population_state(X):
-    from meridian._opt_cuda import pop_grad_cuda
-    from meridian._population import build_population_state, compute_patch_moments_y_torch, spectral_component_partition
+@devices
+@pytest.mark.parametrize("N", [3000, 100_000])
+def test_every_patch_gives_as_many_rows_to_the_sample(N, dev):
+    """Else a patch with a few rows among many would mostly be told by none. Whether its rows follow each other or not."""
+    from meridian._targets_cuda import _ROWS, _stand_ins
+    r = np.random.default_rng(0)
+    rows = np.maximum(3, (N * r.dirichlet(np.full(200, 0.3))).astype(int))
+    for main in (np.repeat(np.arange(200), rows), r.permutation(np.repeat(np.arange(200), rows))):
+        sample, each, had, told = _stand_ins(torch.as_tensor(main, dtype=torch.int32, device=dev), 203)
+        took = np.bincount(main[sample.cpu().numpy()], minlength=203)
+        assert np.array_equal(took, told.cpu().numpy()) and np.array_equal(had.cpu().numpy(), np.bincount(main, minlength=203)) and len(np.unique(sample.cpu().numpy())) == len(sample)
+        assert np.isclose(float(each.double().sum()), len(main), rtol=1e-4)
+        if len(main) <= _ROWS:
+            assert len(sample) == len(main)
+        else:
+            few = rows < _ROWS / 200
+            assert np.array_equal(took[:200][few], rows[few]) and 0.8 * _ROWS < len(sample) < 1.2 * _ROWS
+            assert took[:200][~few].min() > 0.3 * took[:200][~few].mean() and took[:200][~few].max() < 2.0 * took[:200][~few].mean()
+
+
+def _order_by_definition(T, Y, z, v):
+    """For every row -sum_l u (T - E[T | a]) grad a / N, all pairs written out: over the whole map, u the share that patch l has of all rows, and once more in the body around every patch, u the share of the row's own
+    patch in it. E goes through the means of T and a in bins of the distance, those of the rows that stand for all, each for as many as it does; a bin with n rows' worth of these counts as n against one of the straight line
+    through all pairs."""
+    from meridian._targets_cuda import _PLACES
+    Y, z, v = (x.double().cpu().numpy() for x in (Y, z, v))
+    member, stand, main, each = (x.cpu().numpy() for x in (T.member, T.sample, T.main, T.each))
+    N, n, step = len(Y), len(member), T.decode.double().cpu().numpy()
+    i, l = np.arange(N)[:, None], np.arange(n)
+    panel = i // 256 * 256
+    at = panel * ((n + 3) & -4) + 4 * (i % 256) + 256 * (l & -4) + (l & 3) if T.is_cuda else panel * n + l * np.minimum(256, N - panel) + i % 256
+    code, d = T.code.cpu().numpy()[at], Y[:, None] - z[member]
+    far = (d ** 2).sum(2) + v[member]
+
+    def pull(a, u, rank, fine, size):
+        """u (T - E) of every pair."""
+        e = np.arange(_PLACES + 1)
+        edge = (2.0 ** (e // fine) * (1.0 + (e % fine) / fine)) ** 0.25                       # of a: so many bins to every factor 2 of the squared distance
+        k = np.clip(np.searchsorted(edge, a, side="right") - 1, 0, _PLACES - 1)
+        for_all = each.astype(float).reshape(-1, *[1] * (a.ndim - 1))
+        total, sa, sT = (np.bincount(k[stand].ravel(), (for_all * (u * x)[stand]).ravel(), _PLACES) for x in (np.ones_like(a), a, rank))
+        if not total.sum() > 0:                                                               # a body that is all of the data
+            return np.zeros_like(a)
+        on = total > 0
+        x, y, w = sa[on] / total[on], sT[on] / total[on], total[on] / total.sum()
+        level = np.interp(edge, x, y)
+        lo, hi = np.flatnonzero(on)[[0, -1]]
+        if hi > lo:                                                                           # the first and the last bin go on as steeply
+            level[:lo + 1] = y[0] - (level[lo + 1] - y[0]) * min((x[0] - edge[lo]) / (edge[lo + 1] - x[0]), 1.0)
+            level[hi + 1:] = y[-1] + (y[-1] - level[hi]) * min((edge[hi + 1] - x[-1]) / (x[-1] - edge[hi]), 1.0)
+        x0, y0 = (w * x).sum(), (w * y).sum()
+        steep = max((w * (x - x0) * (y - y0)).sum() / max((w * (x - x0) ** 2).sum(), 1e-300), 0.0) if hi > lo else 0.0
+        rows = total / total.sum() * size
+        return u * (rank - (rows[k] * np.interp(a, edge, level) + y0 + steep * (a - x0)) / (rows[k] + 1.0))
+
+    q = T.q.double().cpu().numpy()[member]
+    a = (far + 1.0) ** 0.25
+    out = -(pull(a, np.broadcast_to(q, a.shape), step[0] + step[1] * code, 2, each.sum() ** 2 / (each.astype(float) ** 2).sum())[:, :, None] * d / (2.0 * a ** 3)[:, :, None]).sum(1) / N
+    share = (T.share if T.is_cuda else T.share.T).double().cpu().numpy()[main]
+    for j in range(n):
+        u = share[:, j]
+        count = np.bincount(code[:, j], u, 256)
+        rank = 12 ** 0.5 * ((count.cumsum() - 0.5 * count) / max(count.sum(), 1e-300) - 0.5)
+        told = each * u[stand]
+        unit = (told * far[stand, j]).sum() / max(told.sum(), 1e-300)
+        g = pull((1.0 + far[:, j] / unit) ** 0.25, u, rank[code[:, j]], 8, told.sum() ** 2 / max((told ** 2).sum(), 1e-300)) if unit > 0 else np.zeros(N)
+        out -= g[:, None] * d[:, j] / (2.0 * (unit + far[:, j]) ** 0.75)[:, None] / N
+    return out
+
+
+@devices
+@pytest.mark.parametrize("gap", [6.0, 60.0])
+def test_a_pair_is_compared_with_those_as_far_apart(gap, dev):
+    """The ranks of the data pull and push only by how they differ from the mean rank at the same distance on the map."""
+    from meridian._population import compute_patch_moments_y_torch
+    X, li, B, mass, T = _order_term(gap=gap, dev=dev)
+    for scale in (1.0, 30.0):
+        Y = (scale * (X[:, :2] + 0.5 * torch.randn(len(X), 2, device=dev, generator=torch.Generator(device=dev).manual_seed(0)))).contiguous()
+        z, v = compute_patch_moments_y_torch(Y, li, B, 1.0 / mass.clamp_min(1e-8))
+        out, ref = T(Y, z, v, torch.empty_like(Y)).double().cpu().numpy(), _order_by_definition(T, Y, z, v)
+        assert np.linalg.norm(out - ref) < 2e-3 * np.linalg.norm(ref)
+
+
+@devices
+def test_every_pair_counts_once(dev):
+    """A row is compared with a patch of its body by what this weighs there more than among all rows. A body that is all of the data adds nothing."""
+    from meridian._bodies import hang_together, links_between
     from meridian._targets_cuda import PatchTargets
-    X = torch.as_tensor(X - X.mean(0), device="cuda")
-    N, M = len(X), 60
-    c, _, _ = density_tempered_seeding(X, n_landmarks=M, seed=5)
-    li, B, mass = build_soft_barycenter_weights(X, c)
-    idx, dist = ivf_knn(X, k=60)
-    src, dst, w, _ = calibrate_hybrid_affinities(idx, dist, k_local=15)
-    st = build_population_state(X, None, None, 0.3, li, B, M, src, dst, w)
-    W = torch.zeros(M * M, device="cuda", dtype=torch.float64).index_add_(0, li[src, 0] * M + li[dst, 0], w.double()).view(M, M)
-    T = PatchTargets(X, li, B, M, 0.3, spectral_component_partition(None, None, None, li, N, M, k_knn=15, patch_w=W))
-    assert len(T.levels) == len([lv for lv in st["levels"] if lv["n_comp"] > 0])
-    Y = (X[:, :2] + 0.5 * torch.randn(N, 2, device="cuda")).contiguous()
-    z, v = compute_patch_moments_y_torch(Y, li, B, 1.0 / mass.clamp_min(1e-8))
-    ref, tmp = torch.zeros_like(Y), torch.empty_like(Y)
-    for lv in st["levels"]:
-        kw = {} if lv["cp"] is None else dict(comp_pt=lv["cp"], comp_lm=lv["cl"], n_comp=lv["n_comp"], comp_off=lv["comp_off"], comp_cols=lv["comp_cols"], pt_w=lv["pt_w"], accum=False)
-        assert pop_grad_cuda(Y, z, v, lv["q_n"], lv["B_tgt"], lv["p_n"], torch.zeros(3 * max(1, lv["n_comp"]), device="cuda", dtype=torch.float64), tmp, b2=1.0, sw_sb=lv["sw_sb"], **kw)
-        ref += tmp
-    out = T(Y, z, v, torch.empty_like(Y))
-    assert float((out - ref).norm() / ref.norm()) < 1e-2
+    X, li, B, mass, _ = _order_term(gap=60.0, dev=dev)                                        # five groups far apart
+    group = torch.as_tensor(_blobs(4000, gap=60.0)[1], device=dev)[:, None].eq(torch.arange(5, device=dev)).double()
+    near = torch.zeros(60, 5, device=dev, dtype=torch.float64).index_add_(0, li[:, 0], group)
+    q = mass.double() / mass.sum()
+    for links, whole in ((near @ near.T + 1e-9, False), (torch.outer(q, q), True)):
+        W = hang_together(links_between(links, len(X)), mass)
+        T = PatchTargets(X, li, B, 60, 0.3, W)
+        share = (T.share if T.is_cuda else T.share.T).double()
+        want = (W - q).clamp_min(0.0) * (q / W.diagonal()).clamp_max(1.0) ** 0.25
+        assert float((share - want).abs().max()) < 1e-5 * float(W.max())
+        assert float(share.sum(1).max()) < (0.05 if whole else 1.0) and (whole or float(share.sum(1).min()) > 0.4)
+
+
+@devices
+def test_the_order_force_asks_for_an_order_and_not_for_a_spread(dev):
+    """Rows on a half circle in the data and on a line on the map: other distances, but in the same order. There is hardly a force; with two parts of the line exchanged it is thirty times as large."""
+    from meridian._bodies import hang_together, links_between
+    from meridian._targets_cuda import PatchTargets
+    n, M = 4000, 40
+    x = torch.linspace(0.0, 1.0, n, device=dev)
+    li = (x * M).long().clamp_max(M - 1)[:, None]
+    B = torch.ones(n, 1, device=dev)
+    X = torch.stack([(math.pi * x).cos(), (math.pi * x).sin()], 1).contiguous()
+    side = torch.eye(M, device=dev, dtype=torch.float64)
+    side = side + 0.1 * (side.roll(1, 0) + side.roll(-1, 0))                                  # patches side by side are linked
+    side[0, -1] = side[-1, 0] = 0.0
+    T = PatchTargets(X, li, B, M, 0.0, hang_together(links_between(side, n), torch.full((M,), n / M, device=dev)))
+
+    def force(place):
+        Y = torch.stack([place, torch.zeros_like(place)], 1).contiguous()
+        z = torch.zeros(M, 2, device=dev).index_add_(0, li[:, 0], Y) * M / n
+        v = torch.zeros(M, device=dev).index_add_(0, li[:, 0], (Y - z[li[:, 0]]).square().sum(1)) * M / n
+        return float(T(Y, z, v, torch.empty_like(Y)).norm())
+    swapped = torch.where(x < 0.3, x + 0.3, torch.where(x < 0.6, x - 0.3, x))
+    assert force(200.0 * x) < 0.033 * force(200.0 * swapped)
 
 
 @devices
@@ -405,15 +575,19 @@ def test_a_bounded_reference_keeps_the_few_cells_of_a_new_kind(dev):
 
 
 def test_a_joint_update_that_must_fall_back_to_landmarks_starts_at_their_scale(monkeypatch):
-    """A map of every row is far too wide for a few landmarks: its scale is that of the number of rows."""
+    """A map of every row is far too wide for a few landmarks: these start at the scale of their own number, however wide that map is."""
     from meridian import meridian as module
     X, _ = _blobs(4400)
     m = MERIDIAN(device="cpu", seed=0, atlas_size=300).fit(X[:4000])
     wide = m.embedding_.std()
+    other = copy.deepcopy(m)
+    other.embedding_, other._Y_ref, other._dev_cache = 3.0 * m.embedding_, 3.0 * m._Y_ref, None
     monkeypatch.setattr(module, "_all_rows_memory", lambda *a, **k: 1 << 60)
-    m.partial_fit(X[4000:], freeze_reference=False)
-    assert m.fit_route_["rows"] == "landmarks" and "need about" in m.fit_route_["reason"] and len(m._X_ref) == 300
-    assert len(m.embedding_) == 4400 and m.embedding_.std() < 0.6 * wide
+    for n in (m, other):
+        n.partial_fit(X[4000:], freeze_reference=False)
+        assert n.fit_route_["rows"] == "landmarks" and "need about" in n.fit_route_["reason"] and len(n._X_ref) == 300 and len(n.embedding_) == 4400
+    assert other.embedding_.std() < 0.8 * 3.0 * wide
+    assert abs(other.embedding_.std() / m.embedding_.std() - 1.0) < 0.1
 
 
 @devices
@@ -755,28 +929,17 @@ def test_partition_leaves_the_patch_weights_alone():
 
 
 @devices
-def test_a_component_whose_distances_are_all_equal_has_no_slope(dev):
-    """Its regression divides rounding by rounding."""
-    from meridian._population import spectral_component_partition
-    from meridian._targets_cuda import PatchTargets
-    X, y = _blobs(4000, gap=60.0)
-    X = torch.as_tensor(X - X.mean(0), device=dev)
-    c, _, _ = density_tempered_seeding(X, n_landmarks=60, seed=5)
-    li, B, _ = build_soft_barycenter_weights(X, c)
-    idx, dist = ivf_knn(X, k=60)
-    src, dst, w, _ = calibrate_hybrid_affinities(idx, dist, k_local=15)
-    W = torch.zeros(3600, device=dev, dtype=torch.float64).index_add_(0, li[src, 0] * 60 + li[dst, 0], w.double()).view(60, 60)
-    levels = spectral_component_partition(None, None, None, li, 4000, 60, k_knn=15, patch_w=W)
-    T = PatchTargets(X, li, B, 60, 0.3, levels)
-    y = torch.as_tensor(y, device=dev)
+def test_distances_that_are_all_equal_say_nothing(dev):
+    """Only rounding tells them apart."""
+    X, li, B, mass, T = _order_term(gap=60.0, dev=dev)
+    y = torch.as_tensor(_blobs(4000, gap=60.0)[1], device=dev)
     group = torch.stack([y[li[:, 0] == j].float().mean() for j in range(60)]).round().long()
     g = torch.Generator(device=dev).manual_seed(0)
     place, angle = 700 * torch.randn(5, 2, device=dev, generator=g), 6.283 * torch.rand(4000, device=dev, generator=g)
     Y, Z = (place[y] + 7.3 * torch.stack([angle.cos(), angle.sin()], 1)).contiguous(), place[group].contiguous()     # rows on a circle around their patches
-    for _ in range(3):
-        out = T(Y, Z, torch.zeros(60, device=dev), torch.empty_like(Y))
-    assert len(T.levels) > 1 and bool(torch.isfinite(out).all())
-    assert all(float(lv["fit"][:, 1].abs().max()) < 1e3 for lv in T.levels) and float(out.abs().max()) < 1.0
+    for at in (Z, torch.zeros_like(Z)):
+        out = T(Y if at is Z else (Y - place[y]).contiguous(), at, torch.zeros(60, device=dev), torch.empty_like(Y))
+        assert bool(torch.isfinite(T.curve).all()) and bool(torch.isfinite(out).all()) and float(out.abs().max()) < 1.0
 
 
 # ---------------------------------------------------------------------------
@@ -858,7 +1021,7 @@ def test_far_links_pull_like_their_direct_sum(wide, dev):
     a = torch.tensor(w, device=dev).repeat_interleave(F.s).repeat(N).double() * 0.5 / F.s
     d = Y[i].double() - Y[j].double()
     s2 = torch.tensor(widths or [1.0] * 4, device=dev).double().square().repeat_interleave(F.s).repeat(N)
-    f = (a / (s2 + d.square().sum(1)))[:, None] * d
+    f = (a / (s2 + d.square().sum(1) / 1.5))[:, None] * d
     ref = 4.0 / N * torch.zeros(N, 2, device=dev, dtype=torch.float64).index_add_(0, i, f).index_add_(0, j, -f)
     assert float((out.double() - ref).norm() / ref.norm()) < 1e-4
     m = torch.zeros(N, device=dev, dtype=torch.float64).index_add_(0, i, a).index_add_(0, j, a)
@@ -891,77 +1054,217 @@ def _patches(X, M=24, seed=0):
     return idx, B, W + W.T + 5 * torch.eye(M, device=X.device, dtype=torch.float64)
 
 
-def _log_potentials(Y, idx, B, W):
-    """The mean over the rows of the log of their normaliser, written out: a patch with few rows borrows from where its links lead."""
-    N, M = len(Y), len(W)
-    p = (1.0 / (1.0 + (Y[:, None] - Y[None]).square().sum(2))).sum(1) - 1.0
-    share = torch.zeros(N, M, device=Y.device, dtype=torch.float64).scatter_add_(1, idx.long(), B.double())
-    m = share.sum(0)
-    S = W / W.sum(1, keepdim=True)
-    mean = torch.linalg.solve(torch.diag(m) + N / M * (torch.eye(M, device=Y.device, dtype=torch.float64) - S), share.T @ p)
-    return (m * mean.log()).sum() / N
+class _Given:
+    """Weights of the rows that no epoch changes, and the push on every row as they are told of it."""
+
+    def __init__(self, weight):
+        self.weight = weight
+
+    def update(self, load, count, total):
+        self.load, self.count, self.total = load.clone(), count.clone(), float(total)
 
 
-def test_the_normaliser_is_the_derivative_of_the_mean_log_potential():
-    from meridian._repulsion_cuda import PatchNormaliser
-    g = torch.Generator().manual_seed(0)
-    X = torch.randn(600, 5, generator=g)
+def _pushed(Y, w):
+    """w_i sum_j w_j K_ij of every row, all pairs written out."""
+    return w * (_similar((Y[:, None] - Y[None]).square().sum(2)) @ w - w)
+
+
+def _patch_sums(idx, B, x, M):
+    return torch.zeros(M, device=x.device, dtype=torch.float64).index_add_(0, idx.long().reshape(-1), (B.double() * x[:, None]).reshape(-1))
+
+
+def _chained(M, dev, weak=()):
+    """Patches in a row, each linked with the next, some of them weakly."""
+    S = torch.eye(M, device=dev, dtype=torch.float64)
+    for j in range(M - 1):
+        S[j, j + 1] = S[j + 1, j] = 1e-9 if j in weak else 0.3
+    return S
+
+
+@devices
+def test_patches_hang_together_as_a_walk_along_the_links_goes(dev):
+    """A walk that stops with the chance 1 / t at every step ends in b as often as the row of (P + t L)^-1 P says; there and back make W. What hardly a link joins with others is a body of its own."""
+    from meridian._bodies import hang_together, links_between, typical_body
+    g = torch.Generator(device=dev).manual_seed(0)
+    M = 24
+    mass = torch.randint(20, 80, (M,), device=dev, generator=g).float()
+    N = int(mass.sum())
+    S = _chained(M, dev, weak=(7,)) * mass.double().sqrt()[:, None] * mass.double().sqrt()[None]
+    S = S / S.sum(1).mean()
+    links = links_between(S + torch.triu(S, 1), N)                                            # of both halves the mean counts
+    assert float(links.sum()) == pytest.approx(N) and torch.allclose(links, links.T)
+    W, p = hang_together(links, mass), mass.double().cpu().numpy() / N
+    J = links.cpu().numpy() / N
+    t = 1.0 / (p ** 2).sum()
+    way = np.linalg.solve(np.diag(p) + t * (np.diag(J.sum(1)) - J), np.diag(p))
+    assert np.allclose(W.cpu().numpy(), way @ way / (way @ way).sum(1, keepdims=True), atol=1e-9)
+    assert torch.allclose(W.sum(1), torch.ones(M, device=dev, dtype=torch.float64))
+    flow = mass.double()[:, None] * W
+    assert torch.allclose(flow, flow.T, atol=1e-6 * float(flow.max()))                        # as often from a to b as from b to a
+    assert float(W[:8, 8:].max()) < 1e-6 and float(W[8:, :8].max()) < 1e-6                    # two bodies
+    even, patch = torch.full((M,), 50.0, device=dev), torch.arange(M, device=dev).repeat_interleave(50)
+    for size in (24, 12, 1):                                                                  # what is linked with all others is one body with them
+        S = (torch.arange(M, device=dev)[:, None] // size == torch.arange(M, device=dev) // size).double()
+        assert typical_body(hang_together(links_between(S, 1200), even), even, patch) == pytest.approx(50 * size, rel=5e-2)
+
+
+@devices
+def test_the_area_of_a_row_is_that_of_a_normal_cloud_in_the_plane(dev):
+    """The mean over all pairs of main axes of the body of r^2 / 2, r in units of the spread along both, weighed by the product of their variances; and no more than the rank from the middle gives."""
+    from meridian._bodies import planar_area
+    g = torch.Generator(device=dev).manual_seed(0)
+    M = 60
+    z = torch.randn(M, 6, device=dev, dtype=torch.float64, generator=g) * torch.tensor([5.0, 3.0, 2.0, 1.0, 1.0, 0.5], device=dev, dtype=torch.float64)
+    z[0] *= 1000.0                                                                            # far from all others
+    w = torch.rand(M, M, device=dev, dtype=torch.float64, generator=g)
+    w /= w.sum(1, keepdim=True)
+    said, Z = planar_area(torch.cdist(z, z), w).cpu().numpy(), z.cpu().numpy()
+    for b in range(M):
+        u = w[b].cpu().numpy()
+        x = Z - u @ Z
+        s2, V = np.linalg.eigh((x * u[:, None]).T @ x)
+        s2 = s2.clip(1e-300)
+        r2, s, t = (x @ V) ** 2 / s2, *np.triu_indices(6, 1)
+        full = (r2[:, s] + r2[:, t]) / 2.0 @ (s2[s] * s2[t]) / (s2[s] * s2[t]).sum()
+        farther = u[full > full[b]].sum() + 0.5 * u[b]
+        assert said[b] == pytest.approx(min(full[b], -np.log(farther)), rel=1e-4)
+    assert said[0] < 10.0                                                                     # its r^2 / 2 is that of a body that it makes up alone
+    flat = torch.randn(2000, 2, device=dev, dtype=torch.float64, generator=g) * torch.tensor([3.0, 1.0], device=dev, dtype=torch.float64)
+    one = torch.full((2000, 2000), 1 / 2000, device=dev, dtype=torch.float64)
+    area, r2 = planar_area(torch.cdist(flat, flat), one), (flat / flat.std(0)).square().sum(1)
+    inner = r2 < 6.0
+    assert float((area - 0.5 * r2)[inner].abs().max()) < 0.25                                 # in the plane rank and distance say the same
+    line = torch.arange(40.0, device=dev, dtype=torch.float64)[:, None]
+    assert bool(torch.isfinite(planar_area(torch.cdist(line, line), one[:40, :40] * 50)).all())
+
+
+@devices
+def test_the_weights_of_the_push_are_what_a_cloud_needs_and_what_the_map_lacks(dev):
+    """By patch, ln u makes sum M (ln u - y)^2 + sum D (ln u)^2 + sum L (step of ln u - h along the link)^2 smallest, y the sum of ln u and of half of what every patch lacks; and every row is pushed as others of its
+    patch would be where the whole reach of the kernel is filled: three times as much as the kernel holds."""
+    from meridian._bodies import hang_together, links_between, planar_area
+    from meridian._repulsion_cuda import CauchyRepulsion2D, PatchBalance
+    g = torch.Generator(device=dev).manual_seed(0)
+    N, M = 900, 24
+    X = torch.randn(N, 5, device=dev, generator=g)
     X[0] = 1000.0                                                                             # a row with a patch of its own
     idx, B, W = _patches(X)
-    Y = (4 * torch.randn(600, 2, generator=g, dtype=torch.float64)).requires_grad_(True)
-    norm = PatchNormaliser(idx, B, W)
-    assert float(norm.mass.min()) < 2.0
-    assert torch.allclose(norm.mix.sum(1), torch.ones(24, dtype=torch.float64))               # means of means
-    G, = torch.autograd.grad(_log_potentials(Y, idx, B, W), Y)
-    d = (Y[:, None] - Y[None]).detach()
-    q = 1.0 / (1.0 + d.square().sum(2))
-    a = norm((q.sum(1) - 1.0).float()).double()
-    push = -2.0 / 600 * ((a[:, None] + a[None])[:, :, None] * q.square()[:, :, None] * d).sum(1)
-    assert float((push - G).norm() / G.norm()) < 1e-5
+    Y = (4 * X[:, :2].clamp(-5, 5) + torch.randn(N, 2, device=dev, generator=g)).contiguous()
+    held = (0.6 * X[:, 1].clamp(-2, 2)).exp() * (torch.rand(N, device=dev, generator=g) + 0.5)
+    held /= held.mean()
+    share = torch.zeros(N, M, device=dev, dtype=torch.float64).scatter_add_(1, idx.long(), B.double())
+    S, near = links_between(W, N), torch.cdist(X, X).topk(9, largest=False).indices
+    together = hang_together(S, share.sum(0).float())
+    centre = share.T @ X.double() / share.sum(0)[:, None]
+    apart = torch.cdist(centre, centre)
+    balance = PatchBalance(idx, B, S, held, together, apart)
+    R = CauchyRepulsion2D(N, Y.device, None, balance)
+    for _ in range(200):
+        R(Y)
+    d2 = torch.cdist(Y.double(), Y.double()).square()
+    count = ((_similar(d2) / (1.0 + d2 / 1.5)).sum(1) - 1.0).cpu().numpy()
+    load, area = _pushed(Y.double(), balance.weight.double()).cpu().numpy(), planar_area(apart, together).cpu().numpy()
+    share, S, held, u = (x.double().cpu().numpy() for x in (share, S, held, balance.log_a))
+    assert np.abs(np.log(load / (3.0 * count)) - 2.0 * share @ u).max() < 0.02
+    mass, need, pushed = share.sum(0), share.T @ held, share.T @ (load * N / load.sum())      # by patch
+    y = u + (need - pushed) / (need + pushed)
+    h = 0.5 * (share.T @ np.log(held) / mass + area)
+    rare = mass * (np.diag(together.cpu().numpy()) * N / mass - 1.0)
+    a, b = np.triu_indices(M, 1)
+    along = np.sqrt(S[a, b])[:, None] * (np.eye(M)[a] - np.eye(M)[b])
+    says = np.linalg.lstsq(np.r_[np.diag(np.sqrt(mass)), along, np.diag(np.sqrt(rare.clip(0.0)))], np.r_[np.sqrt(mass) * y, along @ h, np.zeros(M)], rcond=None)[0]
+    says -= mass @ says / N                                                                   # all weights together change nothing
+    assert np.abs(says - u).max() < 2e-3 and np.std(u) > 0.05
+
+
+@devices
+def test_the_balanced_push_is_the_gradient_of_the_smallest_divergence(dev):
+    """What the rows of a patch weigh beside each other left as it is, of all weights by patch the balanced ones make the divergence between affinities and similarities smallest, so the gradient is that with all weights
+    left alone."""
+    from meridian._repulsion_cuda import CauchyRepulsion2D, PatchBalance
+    g = torch.Generator(device=dev).manual_seed(1)
+    N, M = 700, 20
+    X = torch.randn(N, 4, device=dev, generator=g)
+    idx, B, _ = _patches(X, M)
+    Y = (3 * X[:, :2] + 0.5 * torch.randn(N, 2, device=dev, generator=g)).contiguous()
+    held = torch.rand(N, device=dev, generator=g) + 0.2
+    held /= held.mean()
+    alone, one = torch.eye(M, device=dev, dtype=torch.float64), _patch_sums(idx, B, torch.ones(N, device=dev, dtype=torch.float64), M)[None].expand(M, M) / N
+    balance = PatchBalance(idx, B, alone, held, one, 1.0 - alone)                             # one body, but no links along which its patches would know of each other
+    R = CauchyRepulsion2D(N, Y.device, None, balance)
+    for _ in range(200):
+        rep, _ = R(Y)
+    share, target = torch.zeros(N, M, device=dev, dtype=torch.float64).scatter_add_(1, idx.long(), B.double()), _patch_sums(idx, B, held.double(), M)
+    beside = balance.weight.double() / (share @ balance.log_a).exp()
+
+    def smallest(P):
+        x = torch.zeros(M, device=dev, dtype=torch.float64)
+        for _ in range(200):
+            load = _pushed(P, beside * (share @ x).exp())
+            x = x + 0.5 * (target / _patch_sums(idx, B, load * N / load.sum(), M)).log()
+            x = x - x.mean()
+        return float(_pushed(P, beside * (share @ x).exp()).sum().log() - 2.0 / N * (held.double() * (share @ x)).sum())
+
+    for _ in range(3):
+        V = torch.randn(N, 2, device=dev, dtype=torch.float64, generator=g)
+        slope = (smallest(Y.double() + 1e-4 * V) - smallest(Y.double() - 1e-4 * V)) / 2e-4
+        assert float((rep.double() * V).sum()) == pytest.approx(slope, rel=1e-3, abs=1e-5)
 
 
 @devices
 @pytest.mark.parametrize("scale, far, grid", [(0.5, 0, None), (5.0, 1, 512), (60.0, 0, 512), (800.0, 40, 512), (800.0, 40, None)])
-def test_the_normalised_push_matches_automatic_differentiation(scale, far, grid, dev):
-    from meridian._repulsion_cuda import CauchyRepulsion2D, PatchNormaliser
+def test_the_push_of_weighted_rows_matches_automatic_differentiation(scale, far, grid, dev):
+    from meridian._repulsion_cuda import CauchyRepulsion2D
     g = torch.Generator(device=dev).manual_seed(0)
     Y = torch.cat([torch.randn(1500, 2, device=dev, generator=g), 0.1 * torch.randn(1500, 2, device=dev, generator=g) + 2]) * scale
     Y[:far] *= 200.0
-    parts = _patches(torch.cat([Y, torch.randn(3000, 2, device=dev, generator=g)], 1))
-    R = CauchyRepulsion2D(3000, Y.device, grid, PatchNormaliser(*parts))
-    for _ in range(2):
-        R(Y.contiguous(), renew=True)
-    R(Y / 3.0, normalised=False)                                                              # a coarser scale in between changes nothing
-    rep, _ = R(Y.contiguous())
-    at = Y.double().requires_grad_(True)
-    G, = torch.autograd.grad(_log_potentials(at, *parts), at)
+    given = _Given(torch.randn(3000, device=dev, generator=g).mul(0.7).exp())
+    R = CauchyRepulsion2D(3000, Y.device, grid, given)
+    R(Y.contiguous())
+    R(Y / 3.0, balanced=False)                                                                # a coarser scale in between changes nothing
+    rep, Z = R(Y.contiguous())
+    at, w = Y.double().requires_grad_(True), given.weight.double()
+    load = _pushed(at, w)
+    G, = torch.autograd.grad(load.sum().log(), at)
     assert float((rep.double() - G).norm() / G.norm()) < 1e-2
+    assert float(Z) == pytest.approx(float(load.detach().sum()), rel=2e-3) and given.total == float(Z)
+    assert float((given.load.double() - load).norm() / load.norm()) < 5e-3
+    d2 = (at[:, None] - at[None]).square().sum(2)
+    count = (_similar(d2) / (1.0 + d2 / 1.5)).sum(1) - 1.0                                    # the others that a row holds
+    assert float((given.count.double() - count).norm() / count.norm()) < 5e-3
 
 
 @devices
 @pytest.mark.parametrize("grid", [None, 512])
-@pytest.mark.parametrize("normalised", [False, True])
+@pytest.mark.parametrize("weighted", [False, True])
 @pytest.mark.parametrize("scale", [0.5, 40.0, 700.0])
-def test_the_cost_of_a_jump_is_the_change_of_the_objective(scale, normalised, grid, dev):
-    from meridian._repulsion_cuda import CauchyRepulsion2D, PatchNormaliser
+def test_the_cost_of_a_jump_is_the_change_of_the_objective(scale, weighted, grid, dev):
+    from meridian._repulsion_cuda import CauchyRepulsion2D
     g = torch.Generator(device=dev).manual_seed(0)
     Y = (scale * torch.randn(3000, 2, device=dev, generator=g)).contiguous()
-    parts = _patches(torch.randn(3000, 6, device=dev, generator=g))
-    R = CauchyRepulsion2D(3000, Y.device, grid, PatchNormaliser(*parts) if normalised else None)
-    value = (lambda y: float(_log_potentials(y, *parts))) if normalised else (lambda y: math.log(float((1.0 / (1.0 + torch.cdist(y, y).square())).sum()) - 3000))
-    R(Y, renew=normalised)
+    w = torch.randn(3000, device=dev, generator=g).mul(0.7).exp() if weighted else torch.ones(3000, device=dev)
+    R = CauchyRepulsion2D(3000, Y.device, grid, _Given(w) if weighted else None)
+    value = lambda y: float(_pushed(y, w.double()).sum())
     row = torch.arange(0, 3000, 75, device=dev)
     Q = (0.8 * scale * torch.randn(len(row), 2, device=dev, generator=g)).contiguous()
     R(Y, keep=True)
-    own = -1.0 / (1.0 + (Q - Y[row]).square().sum(1))                                         # of the row itself: none at its old place, this much at the new one
-    cost, before, ref = R.cost(Q, row, own).double(), value(Y.double()), []
+
+    def cost(Q, row):
+        """N / 2 times the change of ln Z, to first order, for each of these rows alone."""
+        if dev == "cuda":
+            alone, out = torch.arange(len(row), device=dev), torch.zeros((1, len(row)), device=dev)
+            R.add_cost(Y[row].contiguous(), row, (Q - Y[row])[None].contiguous(), alone, alone.int(), alone.int() + 1, 1.0, 1.0, out)
+            return out[0].double()
+        own = -w[row] * _similar((Q - Y[row]).square().sum(1))                                # of the row itself: none at its old place, this much at the new one
+        return R.cost(Q, row, own).double()
+    before, ref = value(Y.double()), []
     for r, q in zip(row, Q):
         P = Y.double().clone()
         P[r] = q.double()
-        ref.append((value(P) - before) * 3000 / 2)
+        ref.append((value(P) - before) / before * 3000 / 2)
     ref = torch.tensor(ref, device=dev, dtype=torch.float64)
-    assert float((cost - ref).abs().max()) < 0.02 * max(1.0, float(ref.abs().max()))
-    assert grid is None or bool(torch.isinf(R.cost(Q[:1] + 100 * scale, row[:1], own[:1])).all())             # outside the mesh
+    assert float((cost(Q, row) - ref).abs().max()) < 0.02 * max(1.0, float(ref.abs().max()))
+    assert grid is None or bool(torch.isinf(cost(Q[:1] + 100 * scale, row[:1])).all())                        # outside the mesh
 
 
 @devices
@@ -973,8 +1276,8 @@ def test_potential_of_rows_outside_the_mesh(dev):
     Y[1] = Y[0] + 1.0
     R = CauchyRepulsion2D(len(Y), Y.device, 512)
     R(Y.contiguous(), keep=True)
-    ref = (1.0 / (1.0 + torch.cdist(Y[:40].double(), Y.double()).square())).sum(1) - 1.0
-    assert abs(float(ref[0]) - 1.0 / 3.0) < 1e-3 and torch.allclose(R.here[0][:40].double(), ref, atol=1e-5)
+    ref = _similar(torch.cdist(Y[:40].double(), Y.double()).square()).sum(1) - 1.0
+    assert abs(float(ref[0]) - float(_similar(torch.tensor(2.0)))) < 1e-3 and torch.allclose(R.pot[:40].double(), ref, atol=1e-5)
 
 
 @cuda
@@ -1003,19 +1306,20 @@ def _placed(n=6000, seed=0, dev="cuda"):
 def _objective(Y, G, F, far, scales=()):
     """N / 2 times the KL (up to a constant) with the far links at the weights far, plus that of the coarser scales, given by weight and width."""
     N, d2 = len(Y), lambda i, j: (Y[i].double() - Y[j].double()).square().sum(1)
+    apart = lambda d2: 1.5 * torch.log1p(d2 / 1.5)                                            # -ln K
     from meridian._graph_cuda import _decode
     i, j = torch.arange(N, device=Y.device).repeat_interleave(G.k), G.idx.view(-1).long()
-    e = 0.5 * float((_decode(G.w).view(-1).double() * torch.log1p(d2(i, j))).sum())
+    e = 0.5 * float((_decode(G.w).view(-1).double() * apart(d2(i, j))).sum())
     r = torch.arange(N, device=Y.device).repeat_interleave(G.ptr[1:] - G.ptr[:-1])
-    e += 0.5 * float((_decode(G.rev_w).double() * torch.log1p(d2(r, G.rev.long()))).sum())
+    e += 0.5 * float((_decode(G.rev_w).double() * apart(d2(r, G.rev.long()))).sum())
     if far:
         w = torch.tensor(far, device=Y.device, dtype=torch.float64).repeat_interleave(F.s).repeat(N) * 0.5 / F.s
-        e += float((w * torch.log1p(d2(torch.arange(N, device=Y.device).repeat_interleave(F.to.shape[1]), F.to.view(-1).long()))).sum())
+        e += float((w * apart(d2(torch.arange(N, device=Y.device).repeat_interleave(F.to.shape[1]), F.to.view(-1).long()))).sum())
     r2 = torch.cdist(Y.double(), Y.double()).square()
-    log_sum = lambda s2: 0.5 * N * math.log(float((s2 / (s2 + r2)).sum()) - N)
+    log_sum = lambda s: 0.5 * N * math.log(float(_similar(r2, s).sum()) - N)
     i, j = torch.arange(N, device=Y.device).repeat_interleave(F.s), lambda l: F.to[:, l * F.s:(l + 1) * F.s].reshape(-1).long()
     for l, (w, s) in enumerate(scales):
-        e += w * (0.5 / F.s * float(torch.log1p(d2(i, j(l)) / s**2).sum()) + log_sum(s * s))
+        e += w * (0.5 / F.s * float(apart(d2(i, j(l)) / s**2).sum()) + log_sum(s))
     return e + log_sum(1.0)
 
 
@@ -1033,8 +1337,8 @@ def test_the_coarse_scales_pull_and_push_like_the_gradient_of_their_divergences(
     value = 0.0
     for l, (w, s) in enumerate(C.now):
         j = F.to[:, l * F.s:(l + 1) * F.s].reshape(-1).long()
-        q = 1.0 / (1.0 + (at[:, None] - at[None]).square().sum(2) / s**2)
-        value = value + w * (torch.log1p((at[i] - at[j]).square().sum(1) / s**2).sum() / (6000 * F.s) + (q.sum() - 6000).log())
+        q = _similar((at[:, None] - at[None]).square().sum(2), s)
+        value = value + w * (1.5 * torch.log1p((at[i] - at[j]).square().sum(1) / (1.5 * s**2)).sum() / (6000 * F.s) + (q.sum() - 6000).log())
     G, = torch.autograd.grad(value, at)
     assert float((out.double() - G).norm() / G.norm()) < 1e-2
 
@@ -1110,7 +1414,7 @@ def test_moves_leave_pieces_larger_than_the_kernel_holds(dev):
 
 
 def _order_term(n=4000, gap=6.0, dev="cuda"):
-    from meridian._population import spectral_component_partition
+    from meridian._bodies import hang_together, links_between
     from meridian._targets_cuda import PatchTargets
     X, _ = _blobs(n, gap=gap)
     X = torch.as_tensor(X - X.mean(0), device=dev)
@@ -1119,7 +1423,7 @@ def _order_term(n=4000, gap=6.0, dev="cuda"):
     idx, dist = ivf_knn(X, k=60)
     src, dst, w, _ = calibrate_hybrid_affinities(idx, dist, k_local=15)
     W = torch.zeros(3600, device=dev, dtype=torch.float64).index_add_(0, li[src, 0] * 60 + li[dst, 0], w.double()).view(60, 60)
-    T = PatchTargets(X, li, B, 60, 0.3, spectral_component_partition(None, None, None, li, n, 60, k_knn=15, patch_w=W))
+    T = PatchTargets(X, li, B, 60, 0.3, hang_together(links_between(W, n), mass))
     return X, li, B, mass, T
 
 
@@ -1131,78 +1435,63 @@ def test_change_of_the_order_term_is_the_integral_of_its_force(gap, dev):
     Y = (X[:, :2] + 0.5 * torch.randn(N, 2, device=dev, generator=torch.Generator(device=dev).manual_seed(0))).contiguous()
     from meridian._population import compute_patch_moments_y_torch
     z, v = compute_patch_moments_y_torch(Y, li, B, 1.0 / mass.clamp_min(1e-8))
-    T(Y, z, v, torch.empty_like(Y))
-    fit = [lv["fit"].clone() for lv in T.levels]
+    T.measure(Y, z, v)
+    T.share.zero_()                                                                           # a jump takes rows with it whose places in their body are not to be put in order
     row = torch.arange(0, N, 7, device=dev, dtype=torch.int32)
     end = Y[torch.randperm(N, device=dev)[:len(row)]].contiguous()                         # far moves
     change, steps, total = T.change(Y[row.long()].contiguous(), end, row, z, v), 200, 0.0
-    for t in range(steps):                                                                    # the regression held fixed
+    for t in range(steps):                                                                    # the curves held fixed
         P = Y.clone()
         P[row.long()] += (t + 0.5) / steps * (end - Y[row.long()])
-        for lv, f in zip(T.levels, fit):
-            lv["fit"] = f.clone()
-        g = T(P.contiguous(), z, v, torch.empty_like(Y))
+        g = T.pull(P.contiguous(), z, v, torch.empty_like(Y))
         total = total + N * (g[row.long()] * (end - Y[row.long()])).sum(1) / steps
     assert float((change - total).norm() / total.norm()) < 0.02
 
 
 @devices
-def test_order_force_follows_the_growth_of_the_map(dev):
-    """The regression of the last epoch belongs to a smaller map; rescaled, it is that of the present one."""
+def test_a_neighbourhood_is_placed_as_one(dev):
+    """The order force on a row: a part of its own, the greater the less it is one of its k nearest rows, and for the rest the mean of those on itself and on these."""
+    from meridian._allrows import GlobalOrder, _W_GLOBAL
+    from meridian._graph_cuda import SharedNeighborGraph
     X, li, B, mass, T = _order_term(dev=dev)
-    from meridian._population import compute_patch_moments_y_torch
-    Y = (30 * X[:, :2]).contiguous()
-    at = lambda Y_: compute_patch_moments_y_torch(Y_, li, B, 1.0 / mass.clamp_min(1e-8))
-    big = (1.4 * Y).contiguous()
-    T(big, *at(big), torch.empty_like(Y))
-    exact = T(big, *at(big), torch.empty_like(Y)).clone()
-    error = {}
-    for how in ("rescaled", "stale"):
-        for lv in T.levels:
-            lv["fresh"] = False
-        T(Y, *at(Y), torch.empty_like(Y))
-        if how == "rescaled":
-            T.rescaled(1.4)
-        error[how] = float((T(big, *at(big), torch.empty_like(Y)) - exact).norm() / exact.norm())
-    assert error["rescaled"] < 0.02 and error["stale"] > 5 * error["rescaled"]
-
-
-@devices
-def test_order_moves_rows_under_a_wide_kernel_and_patches_under_a_narrow_one(dev):
-    from meridian._allrows import GlobalOrder
-    X, li, B, mass, T = _order_term(dev=dev)
-    hard = torch.zeros_like(B)
-    hard[:, 0] = 1.0                                                                          # every row in one patch
-    mass = torch.bincount(li[:, 0], minlength=60).float()
-    O = GlobalOrder(T, li, hard, mass, None, 1.0)
+    d = torch.cdist(X.double(), X.double()).fill_diagonal_(float("inf"))
+    dist, idx = d.topk(40, 1, largest=False)
+    O = GlobalOrder(T, SharedNeighborGraph(idx.int().contiguous(), dist.float().contiguous(), 15).symmetrise(), li, B, mass, 2.0)
     assert O.rows_per_patch == pytest.approx(len(X) / 60) and O.own(O.rows_per_patch) == pytest.approx(0.5)
     Y = (X[:, :2] + 0.5 * torch.randn(len(X), 2, device=dev)).contiguous()
-    whole, single = O(Y, torch.empty_like(Y), 0.0).clone(), O(Y, torch.empty_like(Y), 1e12).clone()
-    first = li[:, 0]
-    mean = torch.zeros(60, 2, device=dev).index_add_(0, first, single) / mass.clamp_min(1.0)[:, None]
-    assert float((whole - mean[first]).norm() / whole.norm()) < 1e-3
-    half = O(Y, torch.empty_like(Y), O.rows_per_patch)
-    assert float((half - 0.5 * (whole + single)).norm() / half.norm()) < 1e-3
+    for own in (0.0, 0.3, 1.0):
+        out = O(Y, torch.empty_like(Y), own).double()
+        alone = T.pull(Y, O.z, O.v, torch.empty_like(Y)).double()
+        others = alone[idx[:, :15]]
+        usual = 16.0 / 15.0 * others.var(1).sum(1)                                            # how far one of them would be from the mean of fifteen others
+        keep = (own + (1.0 - own) * (1.0 - usual / (alone - others.mean(1)).square().sum(1)).clamp_min(0.0))[:, None]
+        assert own == 1.0 or 0.02 < float((keep > own).double().mean()) < 0.98
+        want = keep * alone + (1.0 - keep) * (alone + others.sum(1)) / 16.0
+        assert float((out - 2.0 * _W_GLOBAL * (want - want.mean(0))).norm() / out.norm()) < 1e-4
 
 
-def test_typical_group_is_that_of_the_median_row():
-    from meridian._allrows import typical_group
-    patch = torch.arange(12).repeat_interleave(torch.tensor([10] * 4 + [40] * 4 + [200] * 4))
-    levels = [None, dict(cl=torch.tensor([0] * 4 + [1] * 4 + [2] * 4), n_comp=3, comp_w=(torch.tensor([40.0, 160.0, 800.0], dtype=torch.float64) / 1000) ** 0.25)]
-    assert typical_group(levels, patch, 12) == pytest.approx(800.0)
-    assert typical_group([None], patch, 12) == pytest.approx(1000.0)
+def test_a_pair_out_of_order_pulls_as_much_as_a_link():
+    """The root of the mean square of both pulls, over distances that are spread as the kernel is."""
+    from meridian._allrows import _W_GLOBAL
+    from meridian._kernel import A
+    u = np.linspace(-40.0, 40.0, 400_001)
+    t = np.exp(u)
+    density = (A - 1.0) / A * (1.0 + t / A) ** -A * t * (u[1] - u[0])
+    link, pair = 4.0 * np.sqrt(t) / (1.0 + t / A), np.sqrt(t) / (2.0 * (t + 1.0) ** 0.75)
+    assert density.sum() == pytest.approx(1.0, rel=1e-4)
+    assert np.sqrt((link ** 2 * density).sum() / (pair ** 2 * density).sum()) == pytest.approx(_W_GLOBAL, rel=1e-4)
 
 
 @cuda
-@pytest.mark.parametrize("seed", [0, 1])
-def test_a_long_group_beside_a_large_one_is_not_cut(seed):
+@pytest.mark.parametrize("seed, epochs", [(0, 700), (1, 1400)])
+def test_a_long_group_beside_a_large_one_is_not_cut(seed, epochs):
     """One normaliser for the whole map asks both for the same room per row: the large one inflates, and the long one cracks."""
     from scipy.sparse import coo_matrix
     from scipy.sparse.csgraph import connected_components
     rng = np.random.default_rng(0)
     X = rng.standard_normal((100_000, 10))
     X[:8000, 0] += 4.0 + 30.0 * rng.random(8000)                                              # evenly along one axis, away from the others
-    Y = torch.as_tensor(MERIDIAN(device="cuda", seed=seed).fit_transform(X.astype(np.float32))[:8000])
+    Y = torch.as_tensor(MERIDIAN(device="cuda", seed=seed, n_epochs=epochs).fit_transform(X.astype(np.float32))[:8000])
     G = torch.as_tensor(X[:8000])
     nb = torch.cdist(G, G).topk(16, largest=False).indices[:, 1:]
     length = (Y[:, None] - Y[nb]).norm(dim=2)

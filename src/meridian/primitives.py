@@ -204,8 +204,13 @@ def build_soft_barycenter_weights(
     centroids: xp.Tensor,
     k_soft: int = 4,
     mass_pt: xp.Tensor | None = None,
+    stretch: xp.Tensor | None = None,
 ) -> tuple[xp.Tensor, xp.Tensor, xp.Tensor]:
-    """Compute sparse soft landmark membership B (top-k_soft nearest centroids per point)."""
+    """Compute sparse soft landmark membership B (top-k_soft nearest centroids per point).
+
+    stretch: how many times longer than the straight one the way along a sheet is between two centroids. The
+    distances of a point grow like those of its nearest centroid: no part of it belongs to the next winding of a roll.
+    """
     N = X.shape[0]
     M0 = centroids.shape[0]
     k_eff = min(k_soft, M0)
@@ -215,6 +220,7 @@ def build_soft_barycenter_weights(
     B_vals = xp.empty((N, k_eff), device=dev, dtype=xp.float32)
     lm_mass = xp.zeros(M0, device=dev, dtype=xp.float64)
     bs = 65536 if dev.type == "cuda" else 8192
+    longer = None if stretch is None else stretch.float().square().contiguous()
 
     with xp.no_grad():
         _mm_bt = None
@@ -222,14 +228,19 @@ def build_soft_barycenter_weights(
             from ._host.ops import mm_bt as _mm_bt, project_patches
         for i in range(0, N, bs):
             xb = X[i:i + bs]
-            pair = project_patches(xb, centroids, c_norm, k_eff) if _mm_bt is not None and k_eff else None
+            pair = project_patches(xb, centroids, c_norm, k_eff if longer is None else M0) if _mm_bt is not None and k_eff else None
             if pair is not None:
                 vals, idx = pair
+                if longer is not None:
+                    vals, place = xp.topk(vals * longer[idx[:, 0]].gather(1, idx), k=k_eff, dim=1, largest=False, sorted=True)
+                    idx = idx.gather(1, place)
             else:
                 if _mm_bt is None:
                     d2 = xp.clamp(_patch_scores(xb, centroids, c_norm), min=0.0)
                 else:
                     d2 = xp.clamp((xb * xb).sum(1, keepdim=True) + c_norm.unsqueeze(0) - 2.0 * _mm_bt(xb, centroids), min=0.0)
+                if longer is not None:
+                    d2 = d2 * longer[d2.argmin(1)]
                 vals, idx = xp.topk(d2, k=k_eff, dim=1, largest=False, sorted=True)
             d = xp.sqrt(vals)
             d0 = d[:, 0:1]

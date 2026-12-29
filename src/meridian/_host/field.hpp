@@ -101,7 +101,7 @@ struct Strips {
 
 static void spread(const Call& a) {
     int n=a.n(0),grid=a.n(1)/2,dx=a.n(2),dy=a.n(3);
-    auto y=a[0].xy(n);auto far=a[1].read<Byte>(n);auto charge=a[3].opt<float>(n);
+    auto y=a[0].xy(n);auto far=a[1].read<Byte>(n);auto weight=a[3].opt<float>(n);
     auto box=Origin(a[2],dx,dy,a[4].rows(),a[4].cols());
     require(dx+box.m<=grid && dy+box.n<=grid);
     auto rho=a[4].dest<float>(box.m,box.n);
@@ -113,7 +113,7 @@ static void spread(const Call& a) {
                 int i=strips.order[slot];
                 auto r=box.map(y[i]);
                 Four wx=spline(r.x-int(r.x)),wy=spline(r.y-int(r.y));
-                float q=charge?charge[i]:1.f;
+                float q=weight?weight[i]:1.f;
                 auto local=rho+box.offset(r);
                 for(int k=0;k<4;k++) {
                     float w=wx[k]*q;
@@ -191,7 +191,7 @@ inline void rows_of_four(V x,float* out){
     _mm512_store_ps(out+32,_mm512_shuffle_ps(s,q,0x44));_mm512_store_ps(out+48,_mm512_shuffle_ps(s,q,0xee));
 }
 template<bool both> __attribute__((noinline)) static void assign(
-    const XY* y,const float* charge,const Origin& box,float* rho,float* other,
+    const XY* y,const float* weight,const Origin& box,float* rho,float* other,
     const int* order,int begin,int end) {
     const int n=box.n;
     for(I p=begin;p<end;p+=16) {
@@ -212,7 +212,7 @@ template<bool both> __attribute__((noinline)) static void assign(
             int base=(j%4)*16+j/4*4;
             auto wx=ax+base;
             __m128 wy=_mm_load_ps(az+base);
-            float q=charge?charge[order[p+j]]:1.f;
+            float q=weight?weight[order[p+j]]:1.f;
             #pragma GCC unroll 4
             for(int k=0;k<4;k++) {
                 auto h=rho+offset[j]+I(k)*n;
@@ -283,10 +283,10 @@ template<bool both> __attribute__((noinline)) static int tile(const XY* y,const 
 
 static bool spread(const Call& a,bool both) {
     int n=a.n(0),grid=a.n(1)/2,dx=a.n(2),dy=a.n(3);
-    auto y=a[0].xy(n);auto far=a[1].read<Byte>(n);auto charge=a[3].opt<float>(n);
+    auto y=a[0].xy(n);auto far=a[1].read<Byte>(n);auto weight=a[3].opt<float>(n);
     auto box=Origin(a[2],dx,dy,a[4].rows(),a[4].cols());
     if(I(box.m)*box.n>INT32_MAX) return false;
-    require(dx+box.m<=grid && dy+box.n<=grid && (!both || charge));
+    require(dx+box.m<=grid && dy+box.n<=grid && (!both || weight));
     auto rho=a[4].dest<float>(box.m,box.n);
     auto other=both?a[5].dest<float>(box.m,box.n):nullptr;
     auto f=both?assign<true>:assign<false>;
@@ -294,7 +294,7 @@ static bool spread(const Call& a,bool both) {
     for(int phase=0;phase<2;phase++) {
         #pragma omp parallel for num_threads(a.threads) schedule(dynamic,1)
         for(int j=phase;j<strips.size;j+=2)
-            f(y,charge,box,rho,other,strips.order.get(),strips.begin[j],strips.begin[j+1]);
+            f(y,weight,box,rho,other,strips.order.get(),strips.begin[j],strips.begin[j+1]);
     }
     return true;
 }
@@ -322,6 +322,7 @@ static bool gather(const Call& a) {
 static bool execute(Name name,const Call& a) {
 #if MERIDIAN_PACKET
     if(__builtin_cpu_supports("x86-64-v4")) {
+        if(name=="two_at_once") return I(a.n(0))*a.n(1)<=INT32_MAX;
         if(name=="sample_field") return wide::gather(a);
         if((name=="spread" || name=="spread_pair") && wide::spread(a,name=="spread_pair")) return true;
     }

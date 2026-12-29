@@ -285,9 +285,6 @@ class Transfer:
 
         def attempt(Y, graph, links, **kw):
             tables = [graph.idx] + ([links.to] if links.levels else [])
-            targets = kw['targets']
-            restore = [(lv, lv['fit'], lv['fresh']) for lv in targets.levels] if targets is not None else []
-            restore_root = getattr(targets, 'root', 1.0) if targets is not None else 1.0
             space = self.id_space(len(Y), kw['grid_size'])
             plan = []
             for table in tables:
@@ -300,8 +297,7 @@ class Transfer:
                     for table in plan:
                         table.copy = table[:]
                     # Y is mutable. Every run creates its own seeded moves,
-                    # repulsion, velocity and gains. Only the patch regression
-                    # is replaced in an object owned by the caller.
+                    # repulsion, velocity and gains.
                     return run(Y.clone(), graph, links, **kw)
                 except RuntimeError as exc:
                     if not allocation_failure(exc):
@@ -310,10 +306,6 @@ class Transfer:
                 finally:
                     for table in plan:
                         table.copy = None
-                for lv, fit, fresh in restore:
-                    lv['fit'], lv['fresh'] = fit, fresh
-                if targets is not None and hasattr(targets, 'root'):
-                    targets.root = restore_root
                 xp.cuda.empty_cache()
             return run(Y, graph, links, **kw)
         return attempt

@@ -2,6 +2,7 @@
 #pragma once
 #include "array.hpp"
 #include "edges.hpp"
+#include "kernel.hpp"
 
 namespace meridian::moves {
 inline int root(int* parent,int v) {
@@ -140,10 +141,10 @@ static void links(const Call& a) {
             }
             if(!used) continue;
             auto edge=[&](XY z,float w,float width) {
-                float before=width+sq(x.x-z.x)+sq(x.y-z.y);
+                float base=kernel::tail*width,before=base+sq(x.x-z.x)+sq(x.y-z.y);
                 for(int j=0;j<used;j++) {
-                    float after=width+sq(p[j].x-z.x)+sq(p[j].y-z.y);
-                    cost[j]+=w*std::log(after/before);
+                    float after=base+sq(p[j].x-z.x)+sq(p[j].y-z.y);
+                    cost[j]+=kernel::tail*w*std::log(after/before);
                 }
             };
             auto add=[&](const edges::Row& table,I q) {
@@ -164,46 +165,41 @@ static void links(const Call& a) {
 
 // Each point has the same translation as every other point of its piece.
 // Remove these pairs from the field evaluated for the moved point.
-template<bool charged>
+template<bool weighted>
 MERIDIAN_MULTIVERSION static void internal(int begin,int end,const XY* y,const XY* q,
-                                         const int* first,const int* last,const float* charge,
-                                         float* result,float* weighted,float width) {
+                                         const int* first,const int* last,const float* u,float* result,float width) {
     constexpr int lanes=16;
+    const float unit=kernel::flat/width;
     for(int i=begin;i<end;i++) {
         auto old=y[i],next=q[i];
-        alignas(64) float sum[lanes]{},extra[lanes]{};
+        alignas(64) float sum[lanes]{};
         for(int j=first[i];j<last[i];j+=lanes) {
             int k=min(last[i]-j,lanes);
             #pragma omp simd
             for(int l=0;l<k;l++) {
                 auto p=y[j+l];
-                float before=width+sq(old.x-p.x)+sq(old.y-p.y);
-                float after=width+sq(next.x-p.x)+sq(next.y-p.y);
-                float delta=width/before-width/after;
-                sum[l]+=delta;
-                if constexpr(charged) extra[l]+=charge[j+l]*delta;
+                float before=kernel::cauchy(1.f+(sq(old.x-p.x)+sq(old.y-p.y))*unit).k;
+                float after=kernel::cauchy(1.f+(sq(next.x-p.x)+sq(next.y-p.y))*unit).k;
+                float less=before-after;
+                if constexpr(weighted) less*=u[j+l];
+                sum[l]+=less;
             }
         }
-        for(int k=lanes/2;k;k/=2) for(int l=0;l<k;l++) {
-            sum[l]+=sum[l+k];
-            if constexpr(charged) extra[l]+=extra[l+k];
-        }
-        result[i]=sum[0]-1.f;
-        if constexpr(charged) weighted[i]=extra[0]-charge[i];
+        for(int k=lanes/2;k;k/=2) for(int l=0;l<k;l++) sum[l]+=sum[l+k];
+        result[i]=sum[0]-(weighted?u[i]:1.f);
     }
 }
 
-template<bool charged> static void own_part(const Call& a) {
+static void own_part(const Call& a) {
     int n=a.n(0); float width=a.f(1);
     auto y=a[0].xy(n),q=a[1].xy(n);
     auto first=a[2].read<int>(n),last=a[3].read<int>(n);
-    auto charge=charged?a[4].read<float>(n):nullptr;
-    auto output=a[4+int(charged)].write<float>(n);
-    auto weighted=charged?a[6].write<float>(n):nullptr;
+    auto u=a[4].opt<float>(n);
+    auto output=a[5].write<float>(n);
+    auto part=u?internal<true>:internal<false>;
     #pragma omp parallel for schedule(dynamic,1) num_threads(a.threads)
-    for(I r=0;r<n;r+=64) internal<charged>(int(r),int(min(I(n),r+64)),y,q,first,last,charge,output,weighted,width);
+    for(I r=0;r<n;r+=64) part(int(r),int(min(I(n),r+64)),y,q,first,last,u,output,width);
 }
-
 
 // Union in the same input order as the serial path-halving traversal.
 // Minimum roots let the final pass consume parents in increasing order.
@@ -229,8 +225,7 @@ static bool execute(Name name,const Call& a) {
     else if(name=="link_change") {
         if(a[5].type<Byte>()) links<true>(a); else links<false>(a);
     }
-    else if(name=="own_part") own_part<false>(a);
-    else if(name=="own_part_charged") own_part<true>(a);
+    else if(name=="own_part") own_part(a);
     else return false;
     return true;
 }

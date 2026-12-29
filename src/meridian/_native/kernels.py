@@ -73,6 +73,7 @@ def startup_units():
         motion._GROUPS,
         queries._QUERY,
         _repulsion_cuda._BOUNDARY,
+        _repulsion_cuda._WEIGHTS,
         _affine._READ,
         _moves._SRC,
         _calibrate_cuda._SRC,
@@ -92,16 +93,18 @@ def startup_units():
         _targets_cuda._SRC,
     ):
         yield src, True
-    from .. import _ranks, _relax, _place, _arrays
+    from .. import _order, _ranks, _relax, _place, _arrays
 
     yield _relax._SRC, True
-    # Each fit searches 4k points. The full rank ladder on the largest
-    # supported neighbourhood bounds the point and column arrays.
+    # An update ends on the ranks up to 4k. The full rank ladder on the
+    # largest supported neighbourhood bounds the point and column arrays.
     largest = _arrays.SEARCH_WIDTH // 4
     n = _ranks.edge(4 * largest)[1] + 2
     _, cols, _ = _ranks.ladder(n, largest, 4 * largest)
     for width in range(_cuda.WARP, _cuda.capacity(len(cols)) + 1, _cuda.WARP):
         yield _ranks.source((), range(width)), False
+    for width in sorted({_order.width(k) for k in range(1, largest + 1)}):
+        yield _order.source(width), True
     for k in range(_cuda.WARP, _cuda.capacity(largest) + 1, _cuda.WARP):
         for src in _place.kernel_sources(n, k):
             yield src, False

@@ -258,40 +258,33 @@ struct Volume {
             }
         }
     }
-    template<int fields> void column(int j,float* data[],const float* weights[],Z* scratch)const {
+    void column(int j,float* data,const float* weights,Z* scratch)const {
         Z *even=scratch,*odd=even+m;
-        Plane{m,n}.transfer<false>(data[0],j,even);
+        Plane{m,n}.transfer<false>(data,j,even);
         for(int i=0;i<m;i++)odd[i]=even[i]*y.w[i];
         y.forward(even);y.forward(odd);
-        // Consume the original columns last, in place. One extra pair
-        // of columns suffices for the second output when there is one.
-        for(int f=fields-1;f>=0;f--){
-            Z* a=even+2*f*m;Z* b=odd+2*f*m;
-            const float* green=weights[f]+I(j)*(m+1);
-            for(int i=0;i<m;i++){
-                V u,v;std::memcpy(&u,green+I(where[0][i])*B,sizeof(V));
-                std::memcpy(&v,green+I(where[1][i])*B,sizeof(V));
-                a[i]=even[i]*u;b[i]=odd[i]*v;
-            }
-            y.inverse(a);y.inverse(b);
-            for(int i=0;i<m;i++)a[i]=a[i]+b[i]*conj(y.w[i]);
-            Plane{m,n}.transfer<true>(data[f],j,a);
+        const float* green=weights+I(j)*(m+1);
+        for(int i=0;i<m;i++){
+            V u,v;std::memcpy(&u,green+I(where[0][i])*B,sizeof(V));
+            std::memcpy(&v,green+I(where[1][i])*B,sizeof(V));
+            even[i]=even[i]*u;odd[i]=odd[i]*v;
         }
+        y.inverse(even);y.inverse(odd);
+        for(int i=0;i<m;i++)even[i]=even[i]+odd[i]*conj(y.w[i]);
+        Plane{m,n}.transfer<true>(data,j,even);
     }
-    template<int fields> void apply(float* data[],const float* weights[],int threads) const {
-        int chunk=std::max((2*fields)*m,n);
+    void apply(float* data,const float* weights,int threads) const {
+        int chunk=std::max(2*m,n);
         auto tmp=scratch<Z>(threads,chunk);
         #pragma omp parallel num_threads(threads)
         {
             Z* buf=tmp.get()+I(omp_get_thread_num())*chunk;
             #pragma omp for schedule(static)
-            for(int i=0;i<m;i+=B) Plane{m,n}.rows_to_freq(x,data[0],i,buf);
+            for(int i=0;i<m;i+=B) Plane{m,n}.rows_to_freq(x,data,i,buf);
             #pragma omp for schedule(static)
-            for(int j=0;j<=n;j+=B) column<fields>(j,data,weights,buf);
+            for(int j=0;j<=n;j+=B) column(j,data,weights,buf);
             #pragma omp for schedule(static)
-            for(int i=0;i<m;i+=B) {
-                for(int p=0;p<fields;p++) Plane{m,n}.freq_to_rows(x,data[p],i,buf);
-            }
+            for(int i=0;i<m;i+=B) Plane{m,n}.freq_to_rows(x,data,i,buf);
         }
     }
 };
@@ -303,11 +296,7 @@ __attribute__((noinline)) static void apply(Name name,const Call& a,int m,int n)
         auto out=a[1].dest<float>(n+B,m+1);
         plan.pack(in,out,a.threads);
     } else {
-        I size=I(m)*2*(n+B);
-        float* data[]={a[0].write<float>(size),a[1].opt_out<float>(size)};
-        const float* filters[]={a[2].mat<float>(n+B,m+1),data[1]?a[3].mat<float>(n+B,m+1):nullptr};
-        if(data[1]) plan.apply<2>(data,filters,a.threads);
-        else plan.apply<1>(data,filters,a.threads);
+        plan.apply(a[0].write<float>(I(m)*2*(n+B)),a[1].mat<float>(n+B,m+1),a.threads);
     }
 }
 #pragma GCC pop_options

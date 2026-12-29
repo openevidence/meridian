@@ -19,7 +19,6 @@ struct args{
     const float* weight;
     XY* g;
     float* radius;
-    const float* lack;
     int N,first,m,w,near,sizes,middle;
     float entropy;
 };
@@ -46,7 +45,6 @@ MERIDIAN_MULTIVERSION
 static void step(const args& a,XY* add,int begin,int end,const vector<Pair>& net,const vector<int>& counts, Vec* pool, Id* index){
     const XY* __restrict__ Y=a.Y;
     const int * __restrict__ W=a.W, * __restrict__ T=a.T;
-    const float* lack=a.lack;
     int w=a.w,m=a.m,sizes=a.sizes,first=a.first;
     Vec * __restrict__ s=pool, * __restrict__ back=s+w,* __restrict__ dx=back+w,* __restrict__ dy=dx+m,
          * __restrict__ d=dy+m,* __restrict__ pull=d+m,* __restrict__ ax=pull+m,* __restrict__ ay=ax+w,* __restrict__ p=ay+w,* __restrict__ tt=p+m;
@@ -114,13 +112,6 @@ static void step(const args& a,XY* add,int begin,int end,const vector<Pair>& net
                 #pragma omp simd
                 for(int l=0;l<B;l++){
                     pull[j].v[l]+=p[j].v[l];total.v[l]+=p[j].v[l];
-                }
-            }
-            if(z==a.middle&&lack){
-                for(int l=0;l<count;l++){
-                    float miss=lack[first+base+l];
-                    for(int j=0;j<size;j++)miss+=lack[id[j].v[l]];
-                    total.v[l]+=max(miss,0.f)/(1+size);
                 }
             }
             for(int l=0;l<B;l++)total.v[l]=(total.v[l]+(size==1?a.entropy:0.f))/(lev.hi-lev.lo);
@@ -326,11 +317,6 @@ __attribute__((noinline)) static void step(const args& a,XY* add,int begin,int e
                 }
                 for(int j=0;j<group && k+j<c;j++) {pull[k+j]+=term[j];total+=term[j];}
             }
-            if(z==a.middle && a.lack){
-                V v=packet::load(a.lack+a.first+base,packet::prefix(count));
-                for(int j=0;j<size;j++)v+=_mm512_i32gather_ps(id[j],a.lack,4);
-                total+=_mm512_max_ps(v,V{})/val(1+size);
-            }
             total=(total+val(size==1?a.entropy:0.f))/val(lev.hi-lev.lo);
             for(int j=lev.lo;j<lev.hi;j++)back[j]+=total;
         }
@@ -379,20 +365,18 @@ static void forces(const Call& a,bool packed=false) {
     const I rows_in=packed?storage(n):n;
     auto g=a[7].out_xy(n);
     args p={a[0].xy(n+first),a[1].mat<int>(rows_in,m),a[2].mat<int>(rows_in,w),level,
-            a[4].read<float>(sizes),rank,a[6].read<float>(m),g,a[8].write<float>(n),
-            a[9].opt<float>(I(n)+first),n,first,m,w,near,sizes,middle,a.f(7)};
+            a[4].read<float>(sizes),rank,a[6].read<float>(m),g,a[8].write<float>(n),n,first,m,w,near,sizes,middle,a.f(7)};
     if(!n) return;
     vector<int> limit(sizes);
     for(int z=0;z<sizes;z++) {
         require(level[z].size>0 && level[z].lo>=0 && level[z].hi<=w && level[z].hi>level[z].lo);
         while(limit[z]<m && rank[limit[z]]<=level[z].size) limit[z]++;
     }
-    if(p.lack) require(level[middle].size<=w);
     const auto net=network(near);
     // Match the same input order and 16 partial maps as the CPU reference.
     int maps=map_count(n),workers=min(a.threads,maps);
     auto owned=packed?nullptr:scratch<XY>(maps,n);
-    auto reductions=packed?a[10].out_xy(I(maps)*n):owned.get();
+    auto reductions=packed?a[9].out_xy(I(maps)*n):owned.get();
     I width=I(6)*m+I(4)*w;
     auto rows=scratch<Vec>(workers,width);
     I columns=I(2)*w+(packed?m:0);

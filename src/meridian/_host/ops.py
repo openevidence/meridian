@@ -239,9 +239,8 @@ def pack_map(table, around, first):
     return _host.invoke("rank_pack", (around.numpy(), table[1]), (first + len(around),))
 
 
-def packed_forces(table, Y, fixed, gradient, radius, lack, numbers):
-    args = (Y.numpy(), *table[:2], *(v.numpy() for v in fixed), gradient.numpy(), radius.numpy(),
-            None if lack is None else lack.numpy(), table[2])
+def packed_forces(table, Y, fixed, gradient, radius, numbers):
+    args = Y.numpy(), *table[:2], *(v.numpy() for v in fixed), gradient.numpy(), radius.numpy(), table[2]
     return _host.invoke("packed_forces", args, numbers)
 
 

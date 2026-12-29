@@ -1,32 +1,25 @@
-"""The end of a fit: every row moves so that its nearest rows in the data are its nearest rows on the map, for neighbourhoods of all sizes at once.
+"""The end of an update: every new row moves among the rows of a finished map, which stay where they are, so that its nearest rows in the data are its nearest rows on the map, for neighbourhoods of several
+sizes at once.
 
 The recall of row i at size s is the share of its s nearest rows that are among the s nearest on the map. Row j is among them if the disc around i that holds s rows
 reaches it. With u = |y_i - y_j|^2 / R^2, R the present radius of that disc, the chance of it is I(s, s) at 1 / (1 + u), the regularised incomplete beta function: the
-areas of two discs with s rows each are Gamma(s) variables where the density is even. For s = 1 this is the kernel 1 / (1 + u) of the map itself. A fit ends with an
-ascent of the mean of these recalls over the sizes 1, 2, 4, ... 4 k, all weighted alike, which is the area under the curve of the recall over the logarithm of the size.
+areas of two discs with s rows each are Gamma(s) variables where the density is even. For s = 1 it is 1 / (1 + u). An update ends with an
+ascent of the mean of these recalls, all sizes weighted alike.
 
 The gradient has two parts. Neighbours near the edge of a disc are pulled inwards. The rows that stand at the edge, which determine R, are pushed outwards by the same
-amount, so that neighbours take the places of strangers. Neighbours well inside a disc and those far out of reach feel nothing. The map as a whole keeps its scale and
-its arrangement, which come from the optimisation before.
+amount, so that neighbours take the places of strangers. Neighbours well inside a disc and those far out of reach feel nothing.
 
 Ranks do not keep two rows apart that have the same neighbours: the best place of one is that of the other. What is raised is therefore the mean recall plus a thousandth of
 the entropy of the map, which for a scatter of points is the mean of log r^2, r the distance of a row from the nearest one. In the gradient this is a push of constant
 strength at the size 1. It grows as 1 / r, so that no two rows meet.
 
-Nor do ranks say how much room a group of rows needs: the recalls are the same if a tight group shrinks as a whole. Left alone the rows of such groups end close to each
-other, around the rows that are neighbours of many. So no place loses the room it had, room being the logarithm of the radius of the disc of k rows. What a place lacks is
-the mean over the k rows around of the room it had less the room it has. If it lacks any, that is added to the push at the edge of the disc of k rows: a single row moves as
-it likes, a place that closes up as a whole is pushed apart again, one that has more room than before is left alone. The room that a place had is the mean over all rows up
-to the edge of the largest disc, so that small holes in a sheet still close.
-
 A row moves by a share |f| / (1 + |f|) of the longest step, f being its force in units of its own disc. On real data and on sheets the median force is about 0.4 at first
-and 0.2 later. In noise, where hardly a neighbour is within reach, it is 5 to 15 times weaker, and the map stays as even as it was.
+and 0.2 later. In noise, where hardly a neighbour is within reach, it is 5 to 15 times weaker.
 """
 from __future__ import annotations
 
 import math
 
-import numpy as np
 from . import _arrays as xp
 
 from ._cuda import WARP, capacity
@@ -56,7 +49,7 @@ __device__ __forceinline__ float total(float value) {
     return value;
 }
 extern "C" __global__ void rank_warp(const float* __restrict__ Y, const int* __restrict__ T, const int* __restrict__ W, const int* __restrict__ ladder, const float* __restrict__ share,
-    const int* __restrict__ rank, const float* __restrict__ weight, float* __restrict__ g, float* __restrict__ radius, const float* __restrict__ lack, const int N, const int first, const int m, const int w, const int near, const int sizes, const int middle, const float entropy) {
+    const int* __restrict__ rank, const float* __restrict__ weight, float* __restrict__ g, float* __restrict__ radius, const int N, const int first, const int m, const int w, const int near, const int sizes, const int middle, const float entropy) {
     const int i = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5), lane = threadIdx.x & 31;
     if (i >= N) return;
     const float x = Y[2LL * (first + i)], y = Y[2LL * (first + i) + 1];
@@ -88,13 +81,6 @@ extern "C" __global__ void rank_warp(const float* __restrict__ Y, const int* __r
     mean /= to - from;
     const float inverse = expf(-mean);
     if (lane == middle) radius[i] = expf(0.5f * mean);
-    float missing = 0.f;
-    if (lack) {
-        int inside = __shfl_sync(full, size, middle);
-        float sum = lack[first + i], at = lack[j];
-        for (int q = 0; q < inside; ++q) sum += __shfl_sync(full, at, q);
-        missing = fmaxf(sum, 0.f) / (1 + inside);
-    }
     const float weight_q = lane < m ? weight[lane] : 0.f;
     const int rank_q = lane < m ? rank[lane] : 0x7fffffff;
     float pull = 0.f, back = 0.f;
@@ -106,7 +92,6 @@ extern "C" __global__ void rank_warp(const float* __restrict__ Y, const int* __r
         float p = k >= rank_q ? slope(u, coef, k) : 0.f;
         pull+=p;
         float held=total(p);
-        if (z==middle) held+=missing;
         if (z==0 && k==1) held+=entropy;
         if (lane>=a && lane<b) back+=held/(b-a);
     }
@@ -122,36 +107,8 @@ extern "C" __global__ void rank_warp(const float* __restrict__ Y, const int* __r
     if (!lane) {atomicAdd(g+2LL*i,ax);atomicAdd(g+2LL*i+1,ay);}
 }
 
-// Morton order is local to a block of consecutive rank updates. At its
-// end restore the input IDs before the next stable tree construction.
-extern "C" __global__ void original(const long long* order,
-        const float2* at, const float* lack, float2* y, float* delta, int n) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n) return;
-    y[order[i]] = at[i];
-    delta[order[i]] = lack[i];
-}
-extern "C" __global__ void invert(const long long* order, int* inverse, int n) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) inverse[order[i]] = i;
-}
-extern "C" __global__ void local_ranks(const long long* order, const int* inverse,
-        const int* data, const float* room, const float* delta, int* near,
-        float* target, float* lack, int n, int m) {
-    int i = blockIdx.x * (blockDim.x / 32) + (threadIdx.x / 32);
-    if (i >= n) return;
-    long long j = order[i];
-    int lane = threadIdx.x % 32;
-    if (!lane) {
-        target[i] = room[j];
-        lack[i] = delta[j];
-    }
-    for (int c = lane; c < m; c += 32)
-        near[(long long)i*m + c] = inverse[data[j*m + c]];
-}
-
 extern "C" __global__ void rank_forces(const float* __restrict__ Y, const int* __restrict__ T, const int* __restrict__ W, const int* __restrict__ ladder, const float* __restrict__ share,
-    const int* __restrict__ rank, const float* __restrict__ weight, float* __restrict__ g, float* __restrict__ radius, const float* __restrict__ lack, const int N, const int first, const int m, const int w, const int near, const int sizes, const int middle, const float entropy) {
+    const int* __restrict__ rank, const float* __restrict__ weight, float* __restrict__ g, float* __restrict__ radius, const int N, const int first, const int m, const int w, const int near, const int sizes, const int middle, const float entropy) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= N) return;
     const float x = Y[2 * (first + i)], y = Y[2 * (first + i) + 1];  // the rows before `first` stay where they are: no force on them is kept
@@ -186,12 +143,6 @@ extern "C" __global__ void rank_forces(const float* __restrict__ Y, const int* _
         fx += pull * dx; fy += pull * dy;
         if (j >= first) { atomicAdd(g + 2 * (j - first), -pull * dx); atomicAdd(g + 2 * (j - first) + 1, -pull * dy); }
     }
-    if (lack) {                                                     // the rows of the disc that gives the radius have less room than they had, on average: its edge is pushed out as well
-        const int inside = ladder[3 * middle];
-        float mean = lack[first + i];
-        for (int q = 0; q < inside; ++q) mean += lack[id[q]];
-        held[middle] += fmaxf(mean, 0.f) / (1 + inside);
-    }
     if (ladder[0] == 1) held[0] += entropy;
     for (int z = 0; z < sizes; ++z) { const int from = ladder[3 * z + 1], to = ladder[3 * z + 2]; for (int q = from; q < to; ++q) back[q] += held[z] / (to - from); }
     for (int q = 0; q < w; ++q) {
@@ -202,28 +153,13 @@ extern "C" __global__ void rank_forces(const float* __restrict__ Y, const int* _
     }
     atomicAdd(g + 2 * i, fx); atomicAdd(g + 2 * i + 1, fy);
 }
-__device__ __forceinline__ void advance(float* Y, float* g, const float* radius,
-        int i, float typical, float rate) {
+extern "C" __global__ void rank_step(float* __restrict__ Y, float* __restrict__ g, const float* __restrict__ radius, const int N, const float typical, const float rate) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= N) return;
     const float unit = fminf(radius[i], typical), x = g[2 * i] * unit, y = g[2 * i + 1] * unit;             // the row's own disc, but not one that is wider than usual
     const float step = rate * unit / (1.f + sqrtf(x * x + y * y));
     Y[2 * i] -= step * x; Y[2 * i + 1] -= step * y;
     g[2 * i] = g[2 * i + 1] = 0.f;
-}
-extern "C" __global__ void rank_step(float* __restrict__ Y, float* __restrict__ g, const float* __restrict__ radius, const int N, const float typical, const float rate) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < N) advance(Y, g, radius, i, typical, rate);
-}
-// The force consumes the previous lack of room. A separate kernel
-// replaces that quantity only after all endpoints have contributed.
-extern "C" __global__ void continue_ranks(float* Y, float* g, const float* radius,
-        float* lack, const float* wanted, const float* rates, const int* clock, int n, float typical) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n) return;
-    lack[i] = wanted[i] - logf(radius[i]);
-    advance(Y, g, radius, i, typical, rates[*clock]);
-}
-extern "C" __global__ void next_rank(int* clock) {
-    if (!threadIdx.x) ++*clock;
 }
 """
 
@@ -266,12 +202,11 @@ def source(steps: list, columns: list) -> str:
 
 
 class _Recall:
-    """The recall of the last rows of a map, those from `first` on, at the sizes given or at all. near: their nearest rows in the data, those of kept_ranks(k, known).
-    around: room for the rows around every one of them on the map; it and near can be tables in main memory (see `_paged`)."""
+    """The recall of the last rows of a map, those from `first` on, at the sizes given or at all. near: their nearest rows in the data, those of kept_ranks(k, known)."""
 
-    def __init__(self, near, first: int, k: int, known: int, sizes: tuple[int, ...] | None = None, around=None):
-        self.rows, self.first, self.around, dev = len(near), first, around, near.device
-        self.near = near.to(xp.int32).contiguous() if xp.is_tensor(near) else near
+    def __init__(self, near: xp.Tensor, first: int, k: int, known: int, sizes: tuple[int, ...] | None = None):
+        self.rows, self.first, self.around, dev = len(near), first, None, near.device
+        self.near = near.to(xp.int32).contiguous()
         self.sizes, self.columns, self.ranked = ladder(first + self.rows, k, known, sizes)
         if self.sizes:
             ints, floats = (lambda v: xp.tensor(v, device=dev, dtype=xp.int32)), (lambda v: xp.tensor(v, device=dev, dtype=xp.float32))
@@ -291,117 +226,49 @@ class _Recall:
         own[:, -1] |= ~own.any(1)
         self.around = around[~own].view(self.rows, -1)[:, self.columns].to(xp.int32).contiguous()
 
-    def forces(self, Y: xp.Tensor, g: xp.Tensor, lack: xp.Tensor | None = None, table=None) -> None:
-        """Adds the downhill direction to g. lack: how much less room every row of the map has than it should keep, as the logarithm of a radius."""
+    def forces(self, Y: xp.Tensor, g: xp.Tensor, table=None) -> None:
+        """Adds the downhill direction to g. table: the neighbours in the layout of the compiled CPU kernel, if there is one."""
         m, w, sizes = self.near.shape[1], len(self.columns), len(self.sizes)
         lanes = WARP if Y.is_cuda and max(m, w, sizes) <= WARP else 1
         numbers = self.rows, self.first, m, w, self.ranked, sizes, self.middle, _ENTROPY
         if table is not None:
             from ._host.ops import packed_forces
-            if packed_forces(table, Y, self.fixed, g, self.radius, lack, numbers):
+            if packed_forces(table, Y, self.fixed, g, self.radius, numbers):
                 return
         _run(self.code, b"rank_warp" if lanes == WARP else b"rank_forces",
-             (Y, self.near, self.around, *self.fixed, g, self.radius, lack), numbers, self.rows * lanes)
-
-    def mean_around(self, x: xp.Tensor, step: int = 1 << 20) -> xp.Tensor:
-        """For every row the mean of x over the rows up to the edge of its largest disc."""
-        tail = (2 * self.columns[-1] - self.columns[-2]) if len(self.columns) >= 2 else (2 * self.columns[-1] + 1)
-        ranks = xp.tensor([-1, *self.columns, tail], device=x.device, dtype=x.dtype)
-        share = 0.5 * (ranks[2:] - ranks[:-2])                                           # the ranks that every column stands for
-        share, out = share / share.sum(), xp.empty_like(x)
-        if not x.is_cuda and xp.is_tensor(self.around):
-            from . import _host
-            if _host.run("mean_value", (x, self.around, share, out), ()):
-                return out
-        if not xp.is_tensor(self.around):
-            xp.cuda.synchronize(x.device)                                             # the device may still be writing the table
-        for a in range(0, len(x), step):
-            out[a:a + step] = (x[self.around[a:a + step].long()] * share).sum(1)             # row by row: the same for any number of threads
-        return out
-
-
-def _climb(y: xp.Tensor, terms: list, epochs: int, copied: xp.Tensor | None = None, keep: bool = False) -> bool:
-    """Moves the rows y uphill on the sum of `terms`: recalls, each with the map it looks at, of which y is a part. keep: every place keeps its room; all rows move then. False
-    if there is nothing to do."""
-    terms, steps = [(term, at) for term, at in terms if term.sizes], round(_STEPS * epochs)
-    if not terms or steps < 1:
-        return False
-    g, typical, search = xp.zeros_like(y), 0.0, {steps * z // _LISTS for z in range(_LISTS)}
-    room = wanted = lack = None
-    tables = [None] * len(terms)
-    if not y.is_cuda:
-        from ._host.ops import pack_map, rank_layout
-        tables = [rank_layout(t.near, len(t.columns), t.first) for t, _ in terms]
-    for step in range(steps):
-        for j, (term, at) in enumerate(terms):
-            if step in search:
-                term.search(at)
-                if tables[j] is not None and not pack_map(tables[j], term.around, term.first):
-                    tables[j] = None
-                if room is not None:
-                    wanted = term.mean_around(room)
-            term.forces(at, g, lack, tables[j])
-        radius = terms[0][0].radius
-        if step == 0:
-            typical = float(radius.median())
-        if keep:
-            lack = radius.log()
-            if room is None:
-                room = lack.clone()
-                wanted = terms[0][0].mean_around(room)
-            lack = lack.neg_().add_(wanted)
-        if copied is not None:
-            radius = radius * (1.0 - copied)
-        _run(terms[0][0].code, b"rank_step", (y, g, radius), (len(y), typical, _RATE * (1.0 - step / steps)), len(y))
-        if y.is_cuda and xp.native() and keep and steps > 1:
-            from ._native.epochs import finish
-            finish(terms[0][0], y, g, typical, room, wanted, lack,
-                   [_RATE * (1.0 - i / steps) for i in range(steps)], search)
-            break
-    return True
-
-
-def _paged(table, k: int, known: int, pages, step: int = 1 << 18) -> tuple:
-    """The columns kept_ranks(k, known) of a table in main memory, and room for the rows around every one on the map. Both lie on the device if there is space for them and for the
-    rest of the ascent, else in main memory, where the kernels read them row by row."""
-    N, ranks = len(table), kept_ranks(k, known)[0]
-    free, tables = pages.available() - 128 * N, []
-    for width in (len(ranks), len(ladder(N, k, known)[1])):
-        there = 4 * N * width <= free
-        free -= 4 * N * width * there
-        tables.append(xp.empty((N, width), device=pages.device, dtype=xp.int32) if there else pages.host((N, width), xp.int32))
-    near, known_rows = (tables[0], table) if xp.is_tensor(tables[0]) else (tables[0].host, table.host)
-    xp.cuda.synchronize(pages.device)                                                 # which may still be writing the table
-    for a in range(0, N, step):
-        near[a:a + step] = known_rows[a:a + step][:, ranks]
-    return tuple(tables)
-
-
-@xp.no_grad()
-def ascend(Y: xp.Tensor, near, k: int, known: int, epochs: int, pages=None) -> xp.Tensor:
-    """The map Y after the ascent. near: the nearest rows of every row in the data, those of kept_ranks(k, known); epochs: those of the optimisation before. pages: the main memory
-    of a fit that does not fit on the device (see `_stream`); near is then the table of all known neighbours in it."""
-    Y = Y.clone(memory_format=xp.contiguous_format)
-    near, around = (near, None) if pages is None else _paged(near, k, known, pages)
-    if not _climb(Y, [(_Recall(near, 0, k, known, around=around), Y)], epochs, keep=True):
-        return Y
-    mu = Y.mean(0, keepdim=True, dtype=xp.float64).to(Y.dtype) if Y.is_cuda else xp.from_numpy(np.mean(Y.numpy(), axis=0, dtype=np.float64, keepdims=True)).to(Y.dtype)
-    return Y - mu
+             (Y, self.near, self.around, *self.fixed, g, self.radius), numbers, self.rows * lanes)
 
 
 @xp.no_grad()
 def join(Y: xp.Tensor, new: xp.Tensor, near: xp.Tensor, among: xp.Tensor, k: int, epochs: int, copied: xp.Tensor | None = None) -> xp.Tensor:
-    """The places of the rows `new` that join the finished map Y, whose rows all stay where they are: an ascent like that at the end of a fit.
+    """The places of the rows `new` that join the finished map Y, whose rows all stay where they are. epochs: those of a fit, by which the steps are counted.
 
-    near: the 4 k nearest rows of every new one in the data, those of Y counted first; among: its k nearest among the new ones alone. Raised is the recall at every
-    second size of a fit among all rows, 1, sqrt(k), k and 4 k, and at the size k within the batch, so that new rows find each other as well as the rows that were there
-    before. All sizes of a fit would cost recall to the rows of Y, which do not make room. copied: how far every new row is a copy of its nearest row (see `_place`): so much smaller is the disc in
+    near: the 4 k nearest rows of every new one in the data, those of Y counted first; among: its k nearest among the new ones alone. Raised is the recall among all rows at the
+    sizes 1, sqrt(k), k and 4 k, and at the size k within the batch, so that new rows find each other as well as the rows that were there before. More sizes would cost recall to
+    the rows of Y, which do not make room. copied: how far every new row is a copy of its nearest row (see `_place`): so much smaller is the disc in
     which it moves, and a copy stays with its original.
     """
-    n, Y = len(Y), xp.cat([Y, new]).contiguous()
-    terms = [_Recall(rows[:, kept_ranks(k, rows.shape[1])[0]], first, k, rows.shape[1], sizes) for rows, first, sizes in ((near, n, (1, round(math.sqrt(k)), k, 4 * k)), (among, 0, (k,)))]
-    _climb(Y[n:], [(term, Y if term.first else Y[n:]) for term in terms], epochs, copied)
-    return Y[n:].clone()
+    n, Y, steps = len(Y), xp.cat([Y, new]).contiguous(), round(_STEPS * epochs)
+    y = Y[n:]
+    terms = [(_Recall(rows[:, kept_ranks(k, rows.shape[1])[0]], first, k, rows.shape[1], sizes), Y if first else y) for rows, first, sizes in ((near, n, (1, round(math.sqrt(k)), k, 4 * k)), (among, 0, (k,)))]
+    terms = [(term, at) for term, at in terms if term.sizes]
+    if terms:
+        g, typical, search, tables = xp.zeros_like(y), 0.0, {steps * z // _LISTS for z in range(_LISTS)}, [None] * len(terms)
+        if not y.is_cuda:
+            from ._host.ops import pack_map, rank_layout
+            tables = [rank_layout(term.near, len(term.columns), term.first) for term, _ in terms]
+        for step in range(steps):
+            for q, (term, at) in enumerate(terms):
+                if step in search:
+                    term.search(at)
+                    if tables[q] is not None and not pack_map(tables[q], term.around, term.first):
+                        tables[q] = None
+                term.forces(at, g, tables[q])
+            radius = terms[0][0].radius
+            if step == 0:
+                typical = float(radius.median())
+            _run(terms[0][0].code, b"rank_step", (y, g, radius if copied is None else radius * (1.0 - copied)), (len(y), typical, _RATE * (1.0 - step / steps)), len(y))
+    return y.clone()
 
 
 def _run(code, name, tensors, scalars, N):

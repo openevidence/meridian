@@ -141,8 +141,9 @@ def test_the_last_step_itself_brings_new_rows_together(device, monkeypatch):
 @pytest.mark.parametrize("device", DEVICES)
 def test_a_joint_update_takes_the_epochs_it_is_given(device, monkeypatch):
     """None at all, too: the last step then leaves the map as it is."""
-    given, ascend = [], _ranks.ascend
-    monkeypatch.setattr(_ranks, "ascend", lambda Y, near, k, known, epochs, *rest: given.append(epochs) or ascend(Y, near, k, known, epochs, *rest))
+    from meridian import _order
+    given, descend = [], _order.descend
+    monkeypatch.setattr(_order, "descend", lambda Y, X, near, k, known, epochs, *rest: given.append(epochs) or descend(Y, X, near, k, known, epochs, *rest))
     X = _groups(900)
     for epochs in (0, 35):
         MERIDIAN(device=device, seed=0).fit(X[:800]).partial_fit(X[800:], freeze_reference=False, n_update_epochs=epochs)

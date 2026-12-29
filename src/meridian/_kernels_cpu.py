@@ -20,8 +20,10 @@ from numba import config, get_num_threads, njit, prange, types
 from . import _arrays as xp
 
 from . import _cpu
+from ._kernel import A as _A
 
 F = np.float32
+_TAIL, _FLAT = F(_A), F(1.0 / _A)          # a, and 1 / a
 _FAST = {"nnan", "nsz", "arcp", "contract", "afn", "reassoc"}          # infinity keeps its meaning
 _NB_VER = tuple(int(p) for p in _numba.__version__.split(".")[:2] if p.isdigit())
 if _NB_VER < (0, 61):
@@ -350,19 +352,37 @@ def _incoming(to, rev, tags, p):
 
 
 @njit(**_ON)
+def among(force: f2, nb: i2, out: f2, N: n, k: n, near: n, own: x):
+    """The mean of a force over every row and the rows nearest to it, the first of its edges. Of its own force a row keeps the part own, and more the less it is one of them. See the CUDA kernel."""
+    bits, m = 0xFFFFF if N <= 1 << 20 else 0xFFFFFF if N <= 1 << 24 else 0xFFFFFFFF, F(near)
+    for i in prange(N):
+        x, y, s = F(0.0), F(0.0), F(0.0)
+        for q in range(near):
+            j = np.int64(nb[i, q]) & bits
+            u, v = force[j, 0] - force[i, 0], force[j, 1] - force[i, 1]
+            x += u
+            y += v
+            s += u * u + v * v
+        d2 = (x / m) * (x / m) + (y / m) * (y / m)
+        usual = max(s / m - d2, F(0.0)) * (m + F(1.0)) / (m - F(1.0)) if near > 1 else F(0.0)
+        part = (F(1.0) - own) * (usual / d2 if d2 > usual else F(1.0)) / (m + F(1.0))
+        out[i, 0], out[i, 1] = force[i, 0] + part * x, force[i, 1] + part * y
+
+
+@njit(**_ON)
 def attract(Y: f2, nb: i2, w: h2, ptr: n1, rev: i1, rev_w: h1, out: f2, N: n, k: n, scale: x):
     for i in prange(N):
         x, y, fx, fy = Y[i, 0], Y[i, 1], F(0.0), F(0.0)
         for s in range(k):
             j, strength = _out_edge(nb, w, i, s)
             dx, dy = x - Y[j, 0], y - Y[j, 1]
-            c = strength / (F(1.0) + dx * dx + dy * dy)
+            c = strength / (F(1.0) + (dx * dx + dy * dy) * _FLAT)
             fx += c * dx
             fy += c * dy
         for p in range(ptr[i], ptr[i + 1]):
             j, strength = _in_edge(rev, rev_w, p, _paired(nb, w))
             dx, dy = x - Y[j, 0], y - Y[j, 1]
-            c = strength / (F(1.0) + dx * dx + dy * dy)
+            c = strength / (F(1.0) + (dx * dx + dy * dy) * _FLAT)
             fx += c * dx
             fy += c * dy
         out[i, 0], out[i, 1] = fx * scale, fy * scale
@@ -426,7 +446,7 @@ def attract_far(Y: f2, to: i2, ptr: n1, rev: i1, rev_level: u1, weight: f1, widt
             for e in range(l * s, l * s + s):
                 j = _address(to, rev_level, i, e)
                 dx, dy = x - Y[j, 0], y - Y[j, 1]
-                c = a / (width2[l] + dx * dx + dy * dy)
+                c = a / (width2[l] + (dx * dx + dy * dy) * _FLAT)
                 fx += c * dx
                 fy += c * dy
                 total += a
@@ -436,7 +456,7 @@ def attract_far(Y: f2, to: i2, ptr: n1, rev: i1, rev_level: u1, weight: f1, widt
             if a == F(0.0):
                 continue
             dx, dy = x - Y[j, 0], y - Y[j, 1]
-            c = a / (width2[l] + dx * dx + dy * dy)
+            c = a / (width2[l] + (dx * dx + dy * dy) * _FLAT)
             fx += c * dx
             fy += c * dy
             total += a
@@ -514,7 +534,7 @@ def _strips(Y, is_far, x0, ih, G, N):
 
 
 @njit(**_ON)
-def spread(Y: f2, is_far: b1, box: f1, charge: f1, rho: f2, N: n, stride: n, off_x: n, off_y: n):
+def spread(Y: f2, is_far: b1, box: f1, weight: f1, rho: f2, N: n, stride: n, off_x: n, off_y: n):
     x0, y0, ih = box[0], box[1], F(1.0) / box[2]
     order, begin = _strips(Y, is_far, x0, ih, stride // 2, N)
     n = len(begin) - 1
@@ -527,7 +547,7 @@ def spread(Y: f2, is_far: b1, box: f1, charge: f1, rho: f2, N: n, stride: n, off
                 ix, iy = int(u), int(v)
                 wx = _spline(u - F(ix))
                 wy = _spline(v - F(iy))
-                c = F(1.0) if len(charge) == 0 else charge[i]
+                c = F(1.0) if len(weight) == 0 else weight[i]
                 for a in range(4):
                     cw = c * wx[a]
                     for b in range(4):
@@ -605,13 +625,22 @@ def sort_cells(Y: f2, cell: i1, slot: i1, end: i1, count: i1, S: f2, row: i1, N:
 
 
 @njit(inline="always")
-def _exp16(t):
-    """exp(16 t) for t in [-0.33, 0], to about 1e-6 of its value; anything finite below."""
-    e = F(1.0) + t * (F(1.0) + t * (F(1.0 / 2.0) + t * (F(1.0 / 6.0) + t * (F(1.0 / 24.0) + t * (F(1.0 / 120.0) + t * F(1.0 / 720.0))))))
-    e *= e
-    e *= e
-    e *= e
-    return e * e
+def _likeness(s):
+    """K = s^-3/2 with s = 1 + d^2 / a, and the share 1 / s of it that is held."""
+    q = F(1.0) / s
+    return q * np.sqrt(q), q
+
+
+@njit(inline="always")
+def _taylor1(w):
+    """The Taylor polynomial of s^-3/2 at T, over its value there; w = 1 - s / T."""
+    return F(1.0) + w * (F(1.5) + w * (F(1.875) + w * F(2.1875)))
+
+
+@njit(inline="always")
+def _taylor2(w):
+    """That of s^-5/2: the derivative of the first."""
+    return F(1.0) + w * (F(2.5) + w * F(4.375))
 
 
 @njit(inline="always")
@@ -621,12 +650,19 @@ def _columns(c, y0, y1, nc, end):
     return (int(end[first - 1]) if first else 0), int(end[c * nc + y1])
 
 
+@njit(inline="always")
+def _edge_values(h, cut):
+    """1 / T for the edge of the direct pairs, and K and the share held there."""
+    near = F(1.0) / (cut * h * cut * h * _FLAT)
+    edge = near * np.sqrt(near)
+    return near, edge, edge * near
+
+
 @njit(**_ON)
-def near_pairs(S: f2, end: i1, row: i1, box: f1, grad: f2, pot: f1, held: f1, charge: f1, grad_c: f2, pot_c: f1, N: n, nc: n, cut: x, half_inv_s2: x, alone: n):
+def near_pairs(S: f2, end: i1, row: i1, box: f1, grad: f2, pot: f1, held: f1, weight: f1, N: n, nc: n, cut: x, alone: n):
     n = int(end[nc * nc - 1])
-    h = box[2]
-    alpha, rc = half_inv_s2 / (h * h), cut * h
-    rc2, inv, at_0, down = rc * rc, F(1.0) / rc, np.exp(-alpha), -alpha * F(1.0 / 16.0)
+    inv = F(1.0) / (cut * box[2])
+    near, edge1, edge2 = _edge_values(box[2], cut)
     X, Z = np.empty(n, np.float32), np.empty(n, np.float32)
     for p in prange(n):
         X[p], Z[p] = S[p, 0], S[p, 1]
@@ -636,60 +672,54 @@ def near_pairs(S: f2, end: i1, row: i1, box: f1, grad: f2, pot: f1, held: f1, ch
         for p in range(256 * block, min(256 * block + 256, n)):
             x, z = X[p], Z[p]
             cx, cy = _cell_of(x, box[0], inv, nc), _cell_of(z, box[1], inv, nc)
-            fx, fy, ph, q2, gx, gy, pc = F(0.0), F(0.0), F(0.0), F(0.0), F(0.0), F(0.0), F(0.0)
+            fx, fy, ph, q2 = F(0.0), F(0.0), F(0.0), F(0.0)
             for c in range(max(cx - 1, 0), min(cx + 1, nc - 1) + 1):
                 lo, hi = _columns(c, max(cy - 1, 0), min(cy + 1, nc - 1), nc, end)
-                Xq, Zq = X[lo:hi], Z[lo:hi]                                               # indices that start at 0 let the loops run on vectors
-                if len(charge) == 0:
+                Xq, Zq, own = X[lo:hi], Z[lo:hi], p - lo                                  # indices that start at 0 let the loops run on vectors
+                if len(weight) == 0:
                     for q in range(len(Xq)):
                         dx, dy = x - Xq[q], z - Zq[q]
-                        r2 = dx * dx + dy * dy
-                        iv = F(1.0) / (F(1.0) + r2)
-                        e = _exp16(down * r2) * iv if r2 < rc2 else F(0.0)
-                        g = e * (alpha + iv)
+                        s = F(1.0) + (dx * dx + dy * dy) * _FLAT
+                        w = F(1.0) - s * near
+                        k, o = _likeness(s)
+                        inside = w > F(0.0) and q != own
+                        e = k - edge1 * _taylor1(w) if inside else F(0.0)
+                        g = k * o - edge2 * _taylor2(w) if inside else F(0.0)
                         ph += e
                         q2 += g
                         fx += g * dx
                         fy += g * dy
                 else:
-                    Cq = charge[lo:hi]
+                    Uq = weight[lo:hi]
                     for q in range(len(Xq)):
                         dx, dy = x - Xq[q], z - Zq[q]
-                        r2 = dx * dx + dy * dy
-                        iv = F(1.0) / (F(1.0) + r2)
-                        e = _exp16(down * r2) * iv if r2 < rc2 else F(0.0)
-                        g = e * (alpha + iv)
-                        w = Cq[q]
-                        ph += e
+                        s = F(1.0) + (dx * dx + dy * dy) * _FLAT
+                        w = F(1.0) - s * near
+                        k, o = _likeness(s)
+                        inside = w > F(0.0) and q != own
+                        e = k - edge1 * _taylor1(w) if inside else F(0.0)
+                        g = k * o - edge2 * _taylor2(w) if inside else F(0.0)
+                        u = Uq[q]
+                        ph += u * e
                         q2 += g
-                        fx += g * dx
-                        fy += g * dy
-                        pc += w * e
-                        gx += w * g * dx
-                        gy += w * g * dy
+                        fx += u * g * dx
+                        fy += u * g * dy
             i = row[p]
             if alone:
                 pot[i], grad[i, 0], grad[i, 1] = F(0.0), F(0.0), F(0.0)
                 if len(held) > 0:
                     held[i] = F(0.0)
-                if len(charge) > 0:
-                    pot_c[i], grad_c[i, 0], grad_c[i, 1] = F(0.0), F(0.0), F(0.0)
-            pot[i] += at_0 * (ph - F(1.0))                                                # less the row itself
-            grad[i, 0] -= F(2.0) * at_0 * fx
-            grad[i, 1] -= F(2.0) * at_0 * fy
+            pot[i] += ph
+            grad[i, 0] -= F(2.0) * fx
+            grad[i, 1] -= F(2.0) * fy
             if len(held) > 0:
-                held[i] += at_0 * (q2 - alpha - F(1.0))
-            if len(charge) > 0:
-                pot_c[i] += at_0 * (pc - charge[p])
-                grad_c[i, 0] -= F(2.0) * at_0 * gx
-                grad_c[i, 1] -= F(2.0) * at_0 * gy
+                held[i] += q2
 
 
 @njit(**_ON)
-def potential_at(Q: f2, S: f2, charge: f1, end: i1, box: f1, phi: f2, out: f1, n: n, G: n, stride: n, nc: n, cut: x, half_inv_s2: x, near: n):
-    h = box[2]
-    ih, alpha, rc = F(1.0) / h, half_inv_s2 / (h * h), cut * h
-    rc2, inv, at_0, down = rc * rc, F(1.0) / rc, np.exp(-alpha), -alpha * F(1.0 / 16.0)
+def potential_at(Q: f2, S: f2, weight: f1, end: i1, box: f1, phi: f2, out: f1, n: n, G: n, stride: n, nc: n, cut: x, near: n):
+    ih, inv = F(1.0) / box[2], F(1.0) / (cut * box[2])
+    nearer, edge1, _ = _edge_values(box[2], cut)
     blocks = (n + 255) // 256
     for j in prange(blocks):
         block = j * (1 if blocks % _MIX == 0 else _MIX) % blocks
@@ -711,119 +741,106 @@ def potential_at(Q: f2, S: f2, charge: f1, end: i1, box: f1, phi: f2, out: f1, n
                 p += pivot
             if near and len(end) > 0:
                 x, z = Q[i, 0], Q[i, 1]
-                cx, cy, s = _cell_of(x, box[0], inv, nc), _cell_of(z, box[1], inv, nc), F(0.0)
+                cx, cy, total = _cell_of(x, box[0], inv, nc), _cell_of(z, box[1], inv, nc), F(0.0)
                 for c in range(max(cx - 1, 0), min(cx + 1, nc - 1) + 1):
                     lo, hi = _columns(c, max(cy - 1, 0), min(cy + 1, nc - 1), nc, end)
-                    Sq = S[lo:hi]
-                    if len(charge) == 0:
-                        for q in range(len(Sq)):
-                            dx, dy = x - Sq[q, 0], z - Sq[q, 1]
-                            r2 = dx * dx + dy * dy
-                            s += _exp16(down * r2) / (F(1.0) + r2) if r2 < rc2 else F(0.0)
-                    else:
-                        Cq = charge[lo:hi]
-                        for q in range(len(Sq)):
-                            dx, dy = x - Sq[q, 0], z - Sq[q, 1]
-                            r2 = dx * dx + dy * dy
-                            s += Cq[q] * _exp16(down * r2) / (F(1.0) + r2) if r2 < rc2 else F(0.0)
-                p += at_0 * s
+                    Sq, Uq, plain = S[lo:hi], weight[lo:hi], len(weight) == 0
+                    for q in range(len(Sq)):
+                        dx, dy = x - Sq[q, 0], z - Sq[q, 1]
+                        s = F(1.0) + (dx * dx + dy * dy) * _FLAT
+                        w = F(1.0) - s * nearer
+                        e = _likeness(s)[0] - edge1 * _taylor1(w) if w > F(0.0) else F(0.0)
+                        total += e if plain else Uq[q] * e
+                p += total
             out[i] = p
 
 
 @njit(**_ON)
-def add_fringe(Q: f2, F_xy: f2, F_c: f1, out: f1, n: n, nf: n):
-    has_c = len(F_c) > 0
+def add_fringe(Q: f2, F_xy: f2, F_w: f1, out: f1, n: n, nf: n):
+    plain = len(F_w) == 0
     for i in prange(n):
         if not np.isfinite(out[i]):
             continue
         x, y, s = Q[i, 0], Q[i, 1], F(0.0)
-        if has_c:
-            for j in range(nf):
-                dx, dy = x - F_xy[j, 0], y - F_xy[j, 1]
-                s += F_c[j] / (F(1.0) + dx * dx + dy * dy)
-        else:
-            for j in range(nf):
-                dx, dy = x - F_xy[j, 0], y - F_xy[j, 1]
-                s += F(1.0) / (F(1.0) + dx * dx + dy * dy)
+        for j in range(nf):
+            dx, dy = x - F_xy[j, 0], y - F_xy[j, 1]
+            k = _likeness(F(1.0) + (dx * dx + dy * dy) * _FLAT)[0]
+            s += k if plain else F_w[j] * k
         out[i] += s
 
 
 @njit(**_ON)
-def far_on_all(Y: f2, far: i1, grad: f2, pot: f1, held: f1, charge: f1, grad_c: f2, pot_c: f1, N: n, n_far: n):
+def far_on_all(Y: f2, far: i1, grad: f2, pot: f1, held: f1, weight: f1, N: n, n_far: n):
     for i in prange(N):
-        fx, fy, ph, q2, gx, gy, pc = F(0.0), F(0.0), F(0.0), F(0.0), F(0.0), F(0.0), F(0.0)
+        fx, fy, ph, q2 = F(0.0), F(0.0), F(0.0), F(0.0)
         for a in range(n_far):
             j = far[a]
             if j == i:
                 continue
-            dx, dy = Y[i, 0] - Y[j, 0], Y[i, 1] - Y[j, 1]
-            q = F(1.0) / (F(1.0) + dx * dx + dy * dy)
-            ph += q
-            q2 += q * q
-            fx += q * q * dx
-            fy += q * q * dy
-            if len(charge) > 0:
-                w = charge[j]
-                pc += w * q
-                gx += w * q * q * dx
-                gy += w * q * q * dy
+            dx, dy, u = Y[i, 0] - Y[j, 0], Y[i, 1] - Y[j, 1], F(1.0) if len(weight) == 0 else weight[j]
+            k, o = _likeness(F(1.0) + (dx * dx + dy * dy) * _FLAT)
+            g = k * o
+            ph += u * k
+            q2 += g
+            fx += u * g * dx
+            fy += u * g * dy
         pot[i] += ph
         grad[i, 0] -= F(2.0) * fx
         grad[i, 1] -= F(2.0) * fy
         if len(held) > 0:
             held[i] += q2
-        if len(charge) > 0:
-            pot_c[i] += pc
-            grad_c[i, 0] -= F(2.0) * gx
-            grad_c[i, 1] -= F(2.0) * gy
 
 
 @njit(**_ON)
-def all_on_far(Y: f2, far: i1, is_far: b1, grad: f2, pot: f1, held: f1, charge: f1, grad_c: f2, pot_c: f1, N: n, n_far: n):
+def all_on_far(Y: f2, far: i1, is_far: b1, grad: f2, pot: f1, held: f1, weight: f1, N: n, n_far: n):
     for a in prange(n_far):
         i = far[a]
-        fx, fy, ph, q2, gx, gy, pc = 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
+        fx, fy, ph, q2 = 0.0, 0.0, 0.0, 0.0
         for j in range(N):
-            dx, dy = Y[i, 0] - Y[j, 0], Y[i, 1] - Y[j, 1]
-            q = F(0.0) if is_far[j] else F(1.0) / (F(1.0) + dx * dx + dy * dy)
-            ph += q
-            q2 += q * q
-            fx += q * q * dx
-            fy += q * q * dy
-            if len(charge) > 0:
-                w = charge[j]
-                pc += w * q
-                gx += w * q * q * dx
-                gy += w * q * q * dy
+            dx, dy, u = Y[i, 0] - Y[j, 0], Y[i, 1] - Y[j, 1], F(1.0) if len(weight) == 0 else weight[j]
+            k, o = _likeness(F(1.0) + (dx * dx + dy * dy) * _FLAT)
+            k = F(0.0) if is_far[j] else k
+            g = k * o
+            ph += u * k
+            q2 += g
+            fx += u * g * dx
+            fy += u * g * dy
         pot[i] += F(ph)
         grad[i, 0] -= F(2.0 * fx)
         grad[i, 1] -= F(2.0 * fy)
         if len(held) > 0:
             held[i] += F(q2)
-        if len(charge) > 0:
-            pot_c[i] += F(pc)
-            grad_c[i, 0] -= F(2.0 * gx)
-            grad_c[i, 1] -= F(2.0 * gy)
 
 
 @njit(**_ON)
-def finish(is_far: b1, grad: f2, pot: f1, held: f1, charge: f1, grad_c: f2, pot_c: f1, renewed: d1, before: d1, total: d1, N: n, pot_0: x):
-    part = np.zeros(_PARTS)
-    scale = F(0.0) if len(charge) == 0 else F(renewed[0] / max(before[0], 1e-300) / N)
+def finish(is_far: b1, grad: f2, pot: f1, held: f1, weight: f1, load: f1, total: d1, N: n, own: x, least: x):
+    """The field is complete but for the row itself. The potential of a lone row can be less than what a Fourier plane rounds: it is never less than what all others on the mesh give from the far corner of
+    its window. load: the push that a row takes part in, its weight times its potential."""
+    part, inside = np.zeros(_PARTS), np.zeros(_PARTS)
     for p in prange(_PARTS):
         s = 0.0
         for i in range(N * p // _PARTS, N * (p + 1) // _PARTS):
-            own = F(0.0) if is_far[i] else pot_0
-            pot[i] -= own
-            s += float(pot[i])
+            if not is_far[i]:
+                s += 1.0 if len(weight) == 0 else float(weight[i])
+        inside[p] = s
+    whole = inside.sum()
+    for p in prange(_PARTS):
+        s = 0.0
+        for i in range(N * p // _PARTS, N * (p + 1) // _PARTS):
+            u = F(1.0) if len(weight) == 0 else weight[i]
+            if not is_far[i]:
+                pot[i] = max(pot[i] - u * own, F(float(least) * (whole - float(u))))
             if len(held) > 0:
                 held[i] = max(held[i], F(0.0))                                            # the mesh part is a difference of large numbers
-            if len(charge) > 0:
-                pot_c[i] -= charge[i] * own
-                for d in range(2):
-                    grad[i, d] = scale * (charge[i] * grad[i, d] + grad_c[i, d])
+            load[i] = u * pot[i]
+            s += float(load[i])
         part[p] = s
-    total[0] += part.sum()
+    total[0] = max(part.sum(), 1e-30)                                                    # 1 / total stays finite in single precision, however far apart all rows are
+    scale = F(2.0 / total[0])
+    for i in prange(N):
+        f = scale * (F(1.0) if len(weight) == 0 else weight[i])
+        grad[i, 0] *= f
+        grad[i, 1] *= f
 
 
 # ---------------------------------------------------------------------------
@@ -937,8 +954,8 @@ def flatten(parent: i1, N: n):
 
 @njit(inline="always")
 def _longer(yx, yy, qx, qy, zx, zy, s2):
-    ax, ay, bx, by = yx - zx, yy - zy, qx - zx, qy - zy
-    return np.log((s2 + bx * bx + by * by) / (s2 + ax * ax + ay * ay))
+    ax, ay, bx, by, s2 = yx - zx, yy - zy, qx - zx, qy - zy, _TAIL * s2
+    return _TAIL * np.log((s2 + bx * bx + by * by) / (s2 + ax * ax + ay * ay))
 
 
 @njit(**_ON)
@@ -972,149 +989,193 @@ def link_change(Y: f2, Q: f2, row: i1, piece: i1, nb: i2, w: h2, ptr: n1, rev: i
 
 
 @njit(**_ON)
-def own_part(A: f2, B: f2, first: i1, last: i1, out: f1, n: n, s2: x):
-    blocks = (n + 63) // 64
+def own_part(A: f2, B: f2, first: i1, last: i1, weight: f1, out: f1, n: n, s2: x):
+    """What a row at A has from the moving piece, the rows first to last, less what one at B would have from it at the old place; the row itself is not part of the first."""
+    blocks, plain, unit = (n + 63) // 64, len(weight) == 0, _FLAT / s2
     for j in prange(blocks):
         block = j * (1 if blocks % _MIX == 0 else _MIX) % blocks
         for r in range(64 * block, min(64 * block + 64, n)):
             ax, ay, bx, by, s = A[r, 0], A[r, 1], B[r, 0], B[r, 1], F(0.0)
-            Aq = A[first[r]:last[r]]
+            Aq, Uq = A[first[r]:last[r]], weight[first[r]:last[r]]
             for q in range(len(Aq)):
                 ux, uy, vx, vy = ax - Aq[q, 0], ay - Aq[q, 1], bx - Aq[q, 0], by - Aq[q, 1]
-                s += s2 / (s2 + ux * ux + uy * uy) - s2 / (s2 + vx * vx + vy * vy)
-            out[r] = s - F(1.0)
-
-
-@njit(**_ON)
-def own_part_charged(A: f2, B: f2, first: i1, last: i1, charge: f1, out: f1, out_c: f1, n: n, s2: x):
-    blocks = (n + 63) // 64
-    for j in prange(blocks):
-        block = j * (1 if blocks % _MIX == 0 else _MIX) % blocks
-        for r in range(64 * block, min(64 * block + 64, n)):
-            ax, ay, bx, by, s, sc = A[r, 0], A[r, 1], B[r, 0], B[r, 1], F(0.0), F(0.0)
-            lo, hi = first[r], last[r]
-            Aq = A[lo:hi]
-            Cq = charge[lo:hi]
-            for q in range(len(Aq)):
-                ux, uy, vx, vy = ax - Aq[q, 0], ay - Aq[q, 1], bx - Aq[q, 0], by - Aq[q, 1]
-                diff = s2 / (s2 + ux * ux + uy * uy) - s2 / (s2 + vx * vx + vy * vy)
-                s += diff
-                sc += Cq[q] * diff
-            out[r] = s - F(1.0)
-            out_c[r] = sc - charge[r]
+                less = _likeness(F(1.0) + (ux * ux + uy * uy) * unit)[0] - _likeness(F(1.0) + (vx * vx + vy * vy) * unit)[0]
+                s += less if plain else Uq[q] * less
+            out[r] = s - (F(1.0) if plain else weight[r])
 
 
 # ---------------------------------------------------------------------------
 # Global order
 # ---------------------------------------------------------------------------
 
-@njit(inline="always")
-def _members(member, Z, var, q):
-    """Centre, variance and weight of the patches in the order of `member`."""
-    n = len(member)
-    x, y, v, w = np.empty(n, np.float32), np.empty(n, np.float32), np.empty(n, np.float32), np.empty(n, np.float32)
-    for m in range(n):
-        l = member[m]
-        x[m], y[m], v[m], w[m] = Z[l, 0], Z[l, 1], var[l], q[l]
-    return x, y, v, w
+_PLACES, _ONE, _FINE, _FINER = 64, 0x3F800000, 22, 20          # places of the curves of the order force: the bins of _targets_cuda
+
+
+@njit(cache=True)
+def _root_at(k, fine):
+    e = np.empty(1, np.float32)
+    e.view(np.int32)[0] = _ONE + (k << fine)
+    return np.sqrt(np.sqrt(float(e[0])))
 
 
 @njit(**_ON)
-def patch_pull(Y: f2, Z: f2, var: f1, q: f1, code: u1, base: n1, comp_row: i1, first: i1, member: i1, decode: f2, fit: f2, weight: f1, out: f2, sums: f2, N: n, b2: x, root: x):
-    r0 = np.sqrt(b2)
-    a0 = np.sqrt(r0)
-    zx, zy, zv, zq = _members(member, Z, var, q)
-    for block in prange((N + 255) // 256):
-        i0 = 256 * block
-        n = min(256, N - i0)
-        W = np.empty((8, 256), np.float32)                                                # one array, so that the compiler sees that its rows do not overlap
-        t0 = 0
-        while t0 < n:                                                                     # runs of rows of the same component
-            c, address = comp_row[i0 + t0], base[i0 + t0]
-            run_ = 1 + (address & 255)
-            t1 = t0 + run_
+def body_ranks(code: u1, main: i1, share: f2, goal: f2, N: n, count: n):
+    """What the codes of the ranks among all pairs ask for inside of a body: the rank in the column of a patch, if every row counts by its share in the body around that patch."""
+    for p in prange(count):
+        own, total, below, every = share[p], np.zeros(256), 0.0, 0.0
+        for i in range(0, N, 256):
+            run_ = min(256, N - i)
+            byte = code[i * count + p * run_:i * count + (p + 1) * run_]
             for t in range(run_):
-                W[0, t], W[1, t] = Y[i0 + t0 + t, 0], Y[i0 + t0 + t, 1]
-            for g in range(2, 8):
-                for t in range(run_):
-                    W[g, t] = F(0.0)
-            if c >= 0:
-                lo, step, mean_T, slope, mean_a = decode[c, 0], decode[c, 1], fit[c, 0], fit[c, 1] / root, (fit[c, 2] + a0) * root - a0
-                for m in range(first[c + 1] - first[c]):
-                    f = first[c] + m
-                    ux, uy, v, w = zx[f], zy[f], zv[f], zq[f]
-                    at = (address >> 8) + run_ * m
-                    byte = code[at:at + run_]
-                    for t in range(run_):
-                        dx, dy = W[0, t] - ux, W[1, t] - uy
-                        e = max(dx * dx + dy * dy + v, F(0.0))
-                        r = np.sqrt(e + b2)
-                        sr = np.sqrt(r)
-                        a = e / ((r + r0) * (sr + a0))
-                        T = lo + step * F(byte[t])
-                        g = F(-0.5) * w * (T - mean_T - slope * (a - mean_a)) / (sr * r)
-                        W[2, t] += g * dx
-                        W[3, t] += g * dy
-                        W[4, t] += w * a
-                        W[5, t] += w * a * a
-                        W[6, t] += w * T
-                        W[7, t] += w * T * a
-            for t in range(run_):
-                i = i0 + t0 + t
-                for g in range(4):
-                    sums[i, g] = W[4 + g, t]
-                if c >= 0:
-                    m_i = weight[i] / F(N)
-                    out[i, 0] += m_i * W[2, t]
-                    out[i, 1] += m_i * W[3, t]
-            t0 = t1
+                total[byte[t]] += float(own[main[i + t]])
+        for k in range(256):
+            every += total[k]
+        for k in range(256):
+            goal[p, k] = F(np.sqrt(12.0) * ((below + 0.5 * total[k]) / max(every, 1e-300) - 0.5))
+            below += total[k]
 
 
 @njit(**_ON)
-def component_sums(sums: f2, comp_row: i1, total: d2, N: n, nc: n):
-    parts = _parts(N)
-    part = np.zeros((parts, nc, 4))
-    for p in prange(parts):
-        s = part[p]
-        for i in range(N * p // parts, N * (p + 1) // parts):
-            c = comp_row[i]
-            if c >= 0:
-                for t in range(4):
-                    s[c, t] += float(sums[i, t])
-    for p in range(parts):
-        total += part[p]
+def order_bins(Y: f2, patch: f2, code: u1, decode: f1, main: i1, share: f2, goal: f2, sample: i1, each: f1, unit: f1, bins: d1, rows: n, count: n, b2: x):
+    """For every bin of the distance the weight of its pairs, and the weighted sums of the root of the distance and of the rank that is asked for: over all pairs, and in the body around every patch."""
+    N, part = len(Y), np.zeros((count, 3 * _PLACES))
+    for p in prange(count):
+        S, body = part[p], bins[(1 + p) * 3 * _PLACES:(2 + p) * 3 * _PLACES]
+        ux, uy, v, own, ask = patch[p, 0], patch[p, 1], patch[p, 2], share[p], goal[p]
+        w = d = 0.0
+        for s in range(rows):
+            i = sample[s]
+            dx, dy, u = Y[i, 0] - ux, Y[i, 1] - uy, each[s] * own[main[i]]
+            w += float(u)
+            d += float(u) * float(dx * dx + dy * dy + v)
+        wide = max(F(d / w), F(1e-20)) if w > 0.0 else F(1e12)                             # a body that no row of the sample tells adds nothing
+        unit[p] = wide
+        body[:] = 0.0
+        e = np.empty(2, np.float32)
+        bits = e.view(np.int32)
+        for s in range(rows):
+            i = sample[s]
+            start = i // 256 * 256
+            c = code[start * count + p * min(256, N - start) + i - start]
+            h = each[s]
+            dx, dy, u = Y[i, 0] - ux, Y[i, 1] - uy, h * own[main[i]]
+            far = dx * dx + dy * dy + v
+            e[0], e[1] = far + b2, F(1.0) + far / wide
+            k, q = 3 * min(max((bits[0] - _ONE) >> _FINE, 0), _PLACES - 1), 3 * min(max((bits[1] - _ONE) >> _FINER, 0), _PLACES - 1)
+            S[k] += float(h)
+            S[k + 1] += float(h * np.sqrt(np.sqrt(e[0])))
+            S[k + 2] += float(h * (decode[0] + decode[1] * F(c)))
+            body[q] += float(u)
+            body[q + 1] += float(u * np.sqrt(np.sqrt(e[1])))
+            body[q + 2] += float(u * ask[c])
+    for p in range(count):                                                                # in order, whatever the number of threads
+        for k in range(3 * _PLACES):
+            bins[k] += float(patch[p, 3]) * part[p, k]
 
 
 @njit(cache=True, error_model="numpy")
-def regress(total: d2, n_row: d1, fit: f2, nc: n):
+def order_curve(bins: d1, size: d1, curve: f2, nc: n):
+    """The curves through the means of these bins (see _targets_cuda)."""
+    v = np.empty(_PLACES + 1)
     for c in range(nc):
-        a, aa, T, Ta = total[c, 0] / n_row[c], total[c, 1] / n_row[c], total[c, 2] / n_row[c], total[c, 3] / n_row[c]
-        spread_ = aa - a * a
-        slope = 0.0 if spread_ <= 1e-10 * max(aa, 1e-24) else (Ta - a * T) / max(spread_, 1e-30)
-        fit[c, 0], fit[c, 1], fit[c, 2] = T, slope, a
+        fine = _FINER if c else _FINE
+        m = bins[c * _PLACES * 3:(c + 1) * _PLACES * 3]
+        v[:] = 0.0
+        a0 = T0 = a_first = T_first = total = 0.0
+        begin, last = -1, -1
+        for k in range(_PLACES):
+            if not m[3 * k] > 0.0:
+                continue
+            a1, T1 = m[3 * k + 1] / m[3 * k], m[3 * k + 2] / m[3 * k]
+            total += m[3 * k]
+            for q in range(last + 1, k + 1):
+                v[q] = T1 if last < 0 else T0 + (T1 - T0) * min(max((_root_at(q, fine) - a0) / max(a1 - a0, 1e-300), 0.0), 1.0)
+            if last < 0:
+                begin, a_first, T_first = k, a1, T1
+            last, a0, T0 = k, a1, T1
+        if last > begin:
+            v[begin] = T_first - (v[begin + 1] - T_first) * min((a_first - _root_at(begin, fine)) / max(_root_at(begin + 1, fine) - a_first, 1e-300), 1.0)
+            T0 += (T0 - v[last]) * min((_root_at(last + 1, fine) - a0) / max(a0 - _root_at(last, fine), 1e-300), 1.0)
+        v[last + 1] = T0
+        mean_a = mean_T = aa = aT = 0.0
+        for k in range(_PLACES):
+            if m[3 * k] > 0.0:
+                mean_a += m[3 * k + 1] / total
+                mean_T += m[3 * k + 2] / total
+        for k in range(_PLACES):
+            if m[3 * k] > 0.0:
+                x = m[3 * k + 1] / m[3 * k] - mean_a
+                aa += m[3 * k] / total * x * x
+                aT += m[3 * k] / total * x * (m[3 * k + 2] / m[3 * k] - mean_T)
+        steep = max(aT / aa, 0.0) if aa > 1e-12 else 0.0
+        level, worth = mean_T - steep * mean_a, 0.0
+        for k in range(_PLACES):
+            here, end = _root_at(k, fine), _root_at(k + 1, fine)
+            one = 1.0 / ((m[3 * k] / total * size[c] if total > 0.0 else 0.0) + 1.0)
+            low, high = v[k] + one * (level + steep * here - v[k]), v[k + 1] + one * (level + steep * end - v[k + 1])
+            slope = (high - low) / (end - here)
+            curve[c, 2 * k], curve[c, 2 * k + 1], curve[c, 2 * _PLACES + k], curve[c, 3 * _PLACES + k] = low - slope * here, slope, worth, here
+            worth += 0.5 * (low + high) * (end - here)
 
 
 @njit(**_ON)
-def patch_change(A: f2, B: f2, row: i1, Z: f2, var: f1, q: f1, code: u1, base: n1, comp_row: i1, first: i1, member: i1, decode: f2, fit: f2, weight: f1, out: f1, n_row: n, b2: x, root: x):
-    zx, zy, zv, zq = _members(member, Z, var, q)
-    shift = np.sqrt(np.sqrt(b2))
+def patch_pull(Y: f2, patch: f2, code: u1, decode: f1, curve: f2, main: i1, share: f2, goal: f2, unit: f1, out: f2, N: n, count: n, b2: x):
+    """Every row is compared with all patches, and once more with those of its body, by the curve around each of them."""
+    for block in prange((N + 255) // 256):
+        i0 = 256 * block
+        run_ = min(256, N - i0)
+        W, e = np.empty((4, 256), np.float32), np.empty((2, 256), np.float32)             # one array, so that the compiler sees that its rows do not overlap
+        bits, line = e.view(np.int32), curve[0]
+        for t in range(run_):
+            W[0, t], W[1, t], W[2, t], W[3, t] = Y[i0 + t, 0], Y[i0 + t, 1], F(0.0), F(0.0)
+        for p in range(count):
+            ux, uy, v, w, u = patch[p, 0], patch[p, 1], patch[p, 2], patch[p, 3], unit[p]
+            byte, own, ask, body = code[i0 * count + run_ * p:i0 * count + run_ * (p + 1)], share[p], goal[p], curve[1 + p]
+            for t in range(run_):
+                dx, dy = W[0, t] - ux, W[1, t] - uy
+                far = dx * dx + dy * dy + v
+                e[0, t], e[1, t] = far + b2, (u + far) / u
+            for t in range(run_):
+                r = np.sqrt(e[0, t])
+                a = np.sqrt(r)
+                k, q, c = min(max((bits[0, t] - _ONE) >> _FINE, 0), _PLACES - 1), min(max((bits[1, t] - _ONE) >> _FINER, 0), _PLACES - 1), byte[t]
+                g = w * (decode[0] + decode[1] * F(c) - line[2 * k] - line[2 * k + 1] * a) / (a * r)
+                s = np.sqrt(e[1, t] * u)
+                g += own[main[i0 + t]] * (ask[c] - body[2 * q] - body[2 * q + 1] * np.sqrt(np.sqrt(e[1, t]))) / (s * np.sqrt(s))
+                W[2, t] += g * (W[0, t] - ux)
+                W[3, t] += g * (W[1, t] - uy)
+        for t in range(run_):
+            out[i0 + t, 0], out[i0 + t, 1] = F(-0.5) / F(N) * W[2, t], F(-0.5) / F(N) * W[3, t]
+
+
+@njit(inline="always")
+def _order_worth(line, bits, a, T):
+    """What it is worth to a pair of rank T to be as far apart as a, the root of a distance whose square has these bits."""
+    k = min(max((bits - _ONE) >> _FINE, 0), _PLACES - 1)
+    begin = line[3 * _PLACES + k]
+    t = a - begin
+    return T * a - (line[2 * _PLACES + k] + t * (line[2 * k] + line[2 * k + 1] * (begin + F(0.5) * t)))
+
+
+@njit(**_ON)
+def patch_change(A: f2, B: f2, row: i1, patch: f2, code: u1, decode: f1, curve: f2, out: f1, n_row: n, N: n, count: n, b2: x):
+    line = curve[0]
     for r in prange(n_row):
         i = row[r]
-        c = comp_row[i]
-        if c < 0:
-            continue
-        at, stride = base[i] >> 8, 1 + (base[i] & 255)
-        lo, hi = first[c], first[c + 1]
-        x, y, v, w = zx[lo:hi], zy[lo:hi], zv[lo:hi], zq[lo:hi]
-        low, step, slope, mean = decode[c, 0] - fit[c, 0], decode[c, 1], fit[c, 1] / root, (fit[c, 2] + shift) * root
+        start = i // 256 * 256
+        at, stride = start * count + i - start, min(256, N - start)
+        e = np.empty((2, count), np.float32)
+        bits = e.view(np.int32)
         Ax, Ay, Bx, By, s = A[r, 0], A[r, 1], B[r, 0], B[r, 1], F(0.0)
-        for m in range(len(x)):
-            ax, ay, bx, by = Ax - x[m], Ay - y[m], Bx - x[m], By - y[m]
-            a = np.sqrt(np.sqrt(max(ax * ax + ay * ay + v[m], F(0.0)) + b2))
-            b = np.sqrt(np.sqrt(max(bx * bx + by * by + v[m], F(0.0)) + b2))
-            T = low + step * F(code[at + stride * m])
-            s -= w[m] * (b - a) * (T - F(0.5) * slope * (a + b - F(2.0) * mean))
-        out[r] += weight[i] * s
+        for m in range(count):
+            ax, ay, bx, by = Ax - patch[m, 0], Ay - patch[m, 1], Bx - patch[m, 0], By - patch[m, 1]
+            e[0, m] = ax * ax + ay * ay + patch[m, 2] + b2
+            e[1, m] = bx * bx + by * by + patch[m, 2] + b2
+        for m in range(count):
+            a, b = np.sqrt(np.sqrt(e[0, m])), np.sqrt(np.sqrt(e[1, m]))
+            T = decode[0] + decode[1] * F(code[at + stride * m])
+            s -= patch[m, 3] * (_order_worth(line, bits[1, m], b, T) - _order_worth(line, bits[0, m], a, T))
+        out[r] = s
 
 
 @njit(**_ON)
@@ -1474,6 +1535,7 @@ def _tred2_tql2(A_in: d2, compute_vecs: types.boolean):
             s = 1.0
             c = 1.0
             p = 0.0
+            split = False                                                                # r is written again below, and can be 0 at the end of a complete sweep as well
             for i in range(m - 1, l - 1, -1):
                 f = s * e[i]
                 b = c * e[i]
@@ -1482,6 +1544,7 @@ def _tred2_tql2(A_in: d2, compute_vecs: types.boolean):
                 if r == 0.0:
                     d[i + 1] -= p
                     e[m] = 0.0
+                    split = True
                     break
                 s = f / r
                 c = g / r
@@ -1495,7 +1558,7 @@ def _tred2_tql2(A_in: d2, compute_vecs: types.boolean):
                         f = z[k, i + 1]
                         z[k, i + 1] = s * z[k, i] + c * f
                         z[k, i] = c * z[k, i] - s * f
-            if r == 0.0 and i >= l:
+            if split:
                 continue
             d[l] -= p
             e[l] = g
@@ -1605,12 +1668,12 @@ def nearest_in_tree(Q: f2, S: f2, code: n1, order: n1, low: f1, ranks: i1, after
 
 
 @njit(**_ON)
-def rank_forces(Y: f2, T: i2, W: i2, ladder: i2, share: f1, rank: i1, weight: f1, g: f2, radius: f1, lack: f1, N: n, first: n, m: n, w: n, near: n, sizes: n, middle: n, entropy: x):
+def rank_forces(Y: f2, T: i2, W: i2, ladder: i2, share: f1, rank: i1, weight: f1, g: f2, radius: f1, N: n, first: n, m: n, w: n, near: n, sizes: n, middle: n, entropy: x):
     parts = min(16, _parts(N))                                                           # every part adds to a map of its own
     part = np.zeros((parts, N, 2), F)
     for a in prange(parts):
         add = part[a]
-        s, back, d, dx, dy, pull, p, t, inverse, held, id_ = np.empty(w, F), np.empty(w, F), np.empty(m, F), np.empty(m, F), np.empty(m, F), np.empty(m, F), np.empty(m, F), np.empty(m, F), np.empty(sizes, F), np.empty(sizes, F), np.empty(w, np.int64)
+        s, back, d, dx, dy, pull, p, t, inverse, id_ = np.empty(w, F), np.empty(w, F), np.empty(m, F), np.empty(m, F), np.empty(m, F), np.empty(m, F), np.empty(m, F), np.empty(m, F), np.empty(sizes, F), np.empty(w, np.int64)
         for i in range(N * a // parts, N * (a + 1) // parts):
             x0, y0 = Y[first + i, 0], Y[first + i, 1]                                    # the rows before `first` stay where they are
             for q in range(w):
@@ -1627,7 +1690,7 @@ def rank_forces(Y: f2, T: i2, W: i2, ladder: i2, share: f1, rank: i1, weight: f1
                 for q in range(ladder[z, 1], ladder[z, 2]):
                     mean += np.log(s[q])
                 mean /= F(ladder[z, 2] - ladder[z, 1])
-                inverse[z], held[z] = np.exp(-mean), F(0.0)
+                inverse[z] = np.exp(-mean)
                 if z == middle:
                     radius[i] = np.exp(F(0.5) * mean)
             for q in range(m):
@@ -1653,11 +1716,6 @@ def rank_forces(Y: f2, T: i2, W: i2, ladder: i2, share: f1, rank: i1, weight: f1
                 for q in range(c):
                     pull[q] += p[q]
                     total += p[q]
-                if z == middle and len(lack):                                            # the place has less room than it had: the edge of this disc is pushed out as well
-                    mean = lack[first + i]
-                    for q in range(size):
-                        mean += lack[id_[q]]
-                    total += max(mean, F(0.0)) / F(1 + size)
                 if size == 1:
                     total += entropy
                 b = total / F(ladder[z, 2] - ladder[z, 1])
@@ -1981,3 +2039,335 @@ def chart(products: f3, weight: f2, reach: f1, scale_x: f1, near: f1, Y: f2, ids
                         for a in range(k):
                             s += S[a, c] * (V[a, e] - ridge * S[a, e])
                         gram[i, c, e] = f * f * s
+
+
+_PART_OF_TWO = np.exp2(np.arange(2048) / 2048).astype(np.float32)
+_POWER_OF_TWO = np.exp2(np.arange(33)).astype(np.float32)
+
+
+@njit(inline="always")
+def _packed(r, s):
+    """Two ranks from 1 to 2^31 in one word, each as 2048 log2 of it."""
+    return np.int32(np.uint32((np.int64(max(F(2048.0) * np.log2(r) + F(0.5), F(0.0))) << 16) | np.int64(max(F(2048.0) * np.log2(s) + F(0.5), F(0.0)))))
+
+
+@njit(inline="always")
+def _between(A, i, B, j, dim):
+    """The squared distance, 1e30 if it is larger."""
+    return min(_gap2(A, i, B, j, dim), F(1e30))
+
+
+@njit(inline="always")
+def _data_rank(q):
+    u = (np.int64(q) >> 16) & 0xffff
+    return _PART_OF_TWO[u & 2047] * _POWER_OF_TWO[u >> 11]
+
+
+@njit(inline="always")
+def _rank_found(line, logs, n, edge, e, w, most):
+    """The rank that a row at the squared distance e had on the map found: that of the rows around at the time, and beyond them as the area grows."""
+    return min(F(w) * (e / edge), most) if e > edge else np.exp(min(_on_line(line, logs, n, np.log(max(e, F(1e-30)))), np.log(most)))
+
+
+@njit(**_ON)
+def group_sums(X: f2, index: i1, weight: f1, ends: i1, out: f2, n: n, dim: n):
+    for block in prange((n + 255) // 256):
+        for b in range(256 * block, min(256 * block + 256, n)):
+            for c in range(dim):
+                out[b, c] = F(0.0)
+            for p in range(ends[b], ends[b + 1]):
+                j, w = index[p], weight[p]
+                for c in range(dim):
+                    out[b, c] += w * X[j, c]
+
+
+@njit(inline="always")
+def _on_line(x, y, n, v):
+    """The value at v of the line through the n points (x, y), flat beyond its ends. Of points with the same x the first counts."""
+    lo, hi = 1, n - 1
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if x[mid] < v:
+            lo = mid + 1
+        else:
+            hi = mid
+    a = lo - 1
+    while a > 0 and x[a - 1] == x[a]:
+        a -= 1
+    return y[a] + min(max((v - x[a]) / max(x[lo] - x[a], F(1e-6)), F(0.0)), F(1.0)) * (y[lo] - y[a])
+
+
+@njit(**_ON)
+def rank_profile(X: f2, P: f2, V: i2, sample: i1, at: i1, out: f2, N: n, first: n, dim: n, m: n, M: n, n: n):
+    for block in prange((N + 63) // 64):
+        d = np.empty(M, F)
+        for i in range(64 * block, min(64 * block + 64, N)):
+            for q in range(M):
+                d[q] = _between(X, i, P, q, dim) if sample[q] != first + i else F(1e30)
+            d.sort()
+            v = F(0.0)
+            for q in range(m + n):
+                v = _between(X, i, X, V[i, q], dim) if q < m else v
+                out[i, q] = np.log(max(v if q < m else max(v, d[at[q - m] - 1]), F(1e-30)))
+
+
+@njit(**_ON)
+def ranks_around(X: f2, V: i2, found: f2, W: i2, line: f2, logs: f1, line0: f2, logs0: f1, edge0: f1, R: i2, N: n, first: n, all_: n, dim: n, w: n, n: n, n0: n, least: x):
+    most = F(all_ - 1)
+    for block in prange((N + 63) // 64):
+        for i in range(64 * block, min(64 * block + 64, N)):
+            for a in range(w):
+                r = max(np.exp(min(_on_line(line[i], logs, n, np.log(max(_between(X, i, X, V[i, a], dim), F(1e-30)))), np.log(most))), least)
+                R[i, a] = _packed(r, _rank_found(line0[i], logs0, n0, edge0[i], _between(found, first + i, found, W[i, a], 2), w, most) if n0 else F(1.0))
+
+
+@njit(**_ON)
+def found_order(Y: f2, W: i2, R: i2, counts: f1, at: i1, line0: f2, edge0: f1, share: f1, N: n, w: n, n0: n, wide: x, full: x, chance: x):
+    for block in prange((N + 63) // 64):
+        for i in range(64 * block, min(64 * block + 64, N)):
+            total = F(0.0)
+            for a in range(w):
+                total += counts[a] / (max(_data_rank(R[i, a]), F(a + 1)) + wide)
+            for a in range(n0):
+                line0[i, a] = np.log(max(_between(Y, i, Y, W[i, at[a] - 1], 2), F(1e-30)))
+            edge0[i] = max(_between(Y, i, Y, W[i, w - 1], 2), F(1e-30))
+            share[i] = min(max((total / full - chance) / (F(1.0) - chance), F(0.0)), F(1.0))
+
+
+@njit(**_ON)
+def found_ground(line0: f2, W: i2, usual: f1, ground: f1, N: n, w: n, n0: n, first: n, last: n, size: n):
+    """The ground that a row takes at every place of the map found, over pi. See the CUDA kernel."""
+    for i in prange(N):
+        area = F(0.0)
+        for b in range(first, last + 1):
+            s = F(0.0)
+            for q in range(size):
+                s += line0[W[i, q], b]
+            step = s / F(size) - usual[b] - area
+            area += step * np.exp(-step) if b > first and step > F(0.0) else step
+        ground[i] = np.exp(area)
+
+
+@njit(inline="always")
+def _logs(v, bits, power, out, n):
+    """ln of v[0:n]. bits: v's own memory read as integers, which is overwritten."""
+    for q in range(n):
+        b = bits[q] - np.int32(0x3f3504f3)                                               # the mantissa from sqrt(1/2) to sqrt(2)
+        power[q] = b >> 23
+        bits[q] = (b & np.int32(0x007fffff)) + np.int32(0x3f3504f3)
+    for q in range(n):
+        m = (v[q] - F(1.0)) / (v[q] + F(1.0))
+        u = m * m
+        out[q] = F(0.6931471806) * F(power[q]) + F(2.0) * m * (F(1.0) + u * (F(1.0 / 3.0) + u * (F(0.2) + u * (F(1.0 / 7.0) + u * F(1.0 / 9.0)))))
+
+
+@njit(inline="always")
+def _ranks_of(codes, shift, x, bits, part, n):
+    """The ranks that are packed in the 16 bits of the codes from `shift` on, each as 2048 log2 of it. bits: x's own memory read as integers."""
+    for q in range(n):
+        v = (codes[q] >> shift) & np.int32(0xffff)
+        part[q] = F(v & np.int32(2047)) * F(1.0 / 2048.0)
+        bits[q] = ((v >> np.int32(11)) + np.int32(127)) << np.int32(23)
+    for q in range(n):                                                                   # 2 to the part, by its series, to 2e-5
+        v = part[q]
+        x[q] *= F(1.0) + v * (F(0.69314718) + v * (F(0.24022651) + v * (F(0.05550411) + v * (F(0.00961813) + v * (F(0.00133336) + v * F(0.00015404))))))
+
+
+@njit(inline="always")
+def _exp16(t):
+    """exp(16 t) for t in [-0.33, 0], to about 1e-6 of its value; anything finite below."""
+    e = F(1.0) + t * (F(1.0) + t * (F(1.0 / 2.0) + t * (F(1.0 / 6.0) + t * (F(1.0 / 24.0) + t * (F(1.0 / 120.0) + t * F(1.0 / 720.0))))))
+    e *= e
+    e *= e
+    e *= e
+    return e * e
+
+
+@njit(inline="always")
+def _change_places(d, s, u, n, e):
+    """The chance that two rows e ranks apart, at the squared distances d1 < d2, change places: (1 - v^2)^s by six terms of its series, v = (d2 - d1) / (d2 + d1)."""
+    for a in range(n):
+        v = (d[a + e] - d[a]) / (d[a + e] + d[a])
+        v *= v
+        u[a] = _exp16(max(F(-0.0625) * s[a] * v * (F(1.0) + v * (F(0.5) + v * (F(1.0 / 3.0) + v * (F(0.25) + v * (F(0.2) + v * F(1.0 / 6.0)))))), F(-1.0)))
+
+
+@njit(inline="always")
+def _worth(p, dp, l, dl, u, n, e):
+    for a in range(n):
+        u[a] *= (p[a] - p[a + e]) * dp[a] + (l[a] - l[a + e]) * dl[a]
+
+
+@njit(inline="always")
+def _add(f, u, n):
+    for a in range(n):
+        f[a] += u[a]
+
+
+@njit(inline="always")
+def _take(f, u, n, e):
+    for a in range(n):
+        f[a + e] -= u[a]
+
+
+@njit(**_ON)
+def rank_order(Y: f2, T: i2, W: i2, R: i2, share: f1, rank: f1, counts: f1, apart: i1, pairs: f3, added: f1, mass: f1, parent: i1, ring: f2, ground: f1, g: f2, up: f2, radius: f1,
+               N: n, m: n, w: n, parts: n, own: n, rows: n, first: n, last: n, wide: x, least: x):
+    S = added[0]
+    base = S if own else wide                                                            # blocks were asked for no neighbours: what they cannot be shown stays as found for every size
+    pieces, columns, far = min(16, _parts(N)), ring.shape[1], len(parent) > 0             # every piece adds to a map of its own
+    afar = far and len(up) > 0                                                           # else the pulls from afar go to g like the others; never the same array twice: a loop is compiled on the promise that no two share memory
+    piece, beyond = np.zeros((pieces, N, 2), F), np.zeros((pieces, N if afar else 0, 2), F)
+    pulls, where, many = np.empty((pieces, (N // pieces + 1) * m if far else 0), F), np.empty((pieces, (N // pieces + 1) * m if far else 0), np.int64), np.zeros(pieces, np.int64)
+    W_ = np.uint64(w)
+    for t in prange(pieces):
+        add, high, count = piece[t], beyond[t] if afar else piece[t], 0
+        d, p, l, f = np.full(2 * w, F(1e30), F), np.ones(2 * w, F), np.zeros(2 * w, F), np.empty(2 * w, F)      # beyond the last row the pairs are worth nothing: all loops run over w, a multiple of 8
+        u, r, s, x_, y_, e_, v_, away_, unseen = np.empty(w, F), np.empty(w, F), np.empty(w, F), np.empty(w, F), np.empty(w, F), np.empty(w, F), np.empty(w, F), np.empty(w, F), np.empty(w, F)
+        bits_r, bits_s, bits_u, power, id_ = r.view(np.int32), s.view(np.int32), u.view(np.int32), np.empty(w, np.int32), np.empty(w, np.int64)
+        who, code = np.empty(w, np.int32), np.empty(w, np.int32)
+        for i in range(N * t // pieces, N * (t + 1) // pieces):
+            x0, y0, fx, fy, away = Y[i, 0], Y[i, 1], F(0.0), F(0.0), F(1.0) - share[i]
+            for q in range(w):
+                j = W[i, q]
+                x_[q], y_[q], away_[q] = x0 - Y[j, 0], y0 - Y[j, 1], away * (F(1.0) - share[j])
+            _ranks_of(R[i], np.int32(16), r, bits_r, u, w)
+            _ranks_of(R[i], np.int32(0), s, bits_s, u, w)
+            for q in range(w):
+                e_[q] = min(max(x_[q] * x_[q] + y_[q] * y_[q], F(1e-30)), F(1e30))
+                v_[q] = F(1.0) / (r[q] + S) + away_[q] * (F(1.0) / ((s[q] if own else min(s[q], r[q])) + base) - F(1.0) / (r[q] + base))
+            moved = 0
+            for q in range(w):                                                           # into the order of the present distances
+                e2, c = e_[q], q
+                while c > 0 and d[c - 1] > e2:
+                    d[c], id_[c] = d[c - 1], id_[c - 1]
+                    c -= 1
+                d[c], id_[c] = e2, q
+                moved += q - c
+            for q in range(w):
+                c = id_[q]
+                p[q], f[q], f[q + w], who[q], code[q], unseen[q] = v_[c], F(0.0), F(0.0), W[i, c], R[i, c], away_[c]
+                u[q] = p[q]
+            if moved:                                                                    # the next step begins with this order
+                for q in range(w):
+                    W[i, q], R[i, q] = who[q], code[q]
+            _logs(u, bits_u, power, l, w)
+            for z in range(parts):
+                e = np.uint64(apart[z])
+                _change_places(d, pairs[0, z], u, W_, e)
+                _worth(p, pairs[1, z], l, pairs[2, z], u, W_, e)
+                _add(f, u, W_)
+                _take(f, u, W_, e)
+            if far:
+                end = d[w - 1]
+                for q in range(m):                                                       # known neighbours beyond the rows around
+                    if rank[q] > least:
+                        j = T[i, q]
+                        ex, ey = x0 - Y[j, 0], y0 - Y[j, 1]
+                        e2 = min(ex * ex + ey * ey, F(1e30))
+                        if e2 > end:
+                            x_far = min(F(w) * (e2 / end), F(N - 1))
+                            v, a_ = F(1.0) / (rank[q] + S), F(1.0) / (x_far + S)
+                            if own:                                                      # a block is drawn in as far as either can be shown its neighbours
+                                v += away * (F(1.0) - share[j]) * (a_ - v)
+                            pull = counts[q] * x_far * a_ * (v + (np.log(v / a_) - F(1.0)) * a_)
+                            k_, back = pull / e2, mass[own + i] / mass[own + j] if own else F(1.0)
+                            high[i, 0] += k_ * ex
+                            high[i, 1] += k_ * ey
+                            high[j, 0] -= back * k_ * ex
+                            high[j, 1] -= back * k_ * ey
+                            b, x_far = parent[own + i], x_far * F(0.125)
+                            if b >= 0:                                                   # none if so many places coincide that there are no blocks
+                                while x_far > columns and parent[b] >= 0:
+                                    b, x_far = parent[b], x_far * F(0.125)
+                                pulls[t, count], where[t, count] = pull * mass[own + i], (b - rows) * columns + min(max(int(x_far) - 1, 0), columns - 1)
+                                count += 1
+            if own:
+                for q in range(columns):                                                 # what is farther than the list is long, around a block of the last level, counts for its last place
+                    k_ = ring[own - rows + i, q]
+                    if k_ != 0:
+                        a, b = max(min(q, w - 1) - 2, 0), min(q + 2, w - 1)
+                        k_ /= mass[own + i] * F(b - a + 1)
+                        for v in range(a, b + 1):
+                            f[v] -= k_
+            if len(ground):                                                              # a disc wider than the ground of its rows draws the row at its edge in, a narrower one puts it off
+                each = ground[i]
+                for q in range(w):
+                    full = F(q + 1) * each
+                    f[q] += unseen[q] * F(q + 1) / (F(q + 1) + wide) * (d[q] - full) / (d[q] + full) * min(full / d[q], F(1.0))
+            mean = F(0.0)
+            for q in range(first, last):
+                mean += np.log(d[q])
+            radius[i] = F(0.5) * mean / F(last - first)
+            for q in range(w):
+                c = id_[q]
+                k_ = f[q] / d[q]
+                ex, ey, j = k_ * x_[c], k_ * y_[c], who[q]
+                fx += ex
+                fy += ey
+                back = mass[own + i] / mass[own + j] if own else F(1.0)
+                add[j, 0] -= back * ex
+                add[j, 1] -= back * ey
+            add[i, 0] += fx
+            add[i, 1] += fy
+        many[t] = count
+    for block in prange((N + 4095) // 4096):
+        for t in range(pieces):
+            for i in range(4096 * block, min(4096 * block + 4096, N)):
+                g[i, 0] += piece[t, i, 0]
+                g[i, 1] += piece[t, i, 1]
+                if afar:
+                    up[i, 0] += beyond[t, i, 0]
+                    up[i, 1] += beyond[t, i, 1]
+    flat = ring.reshape(-1)
+    for t in range(pieces):
+        for q in range(many[t]):
+            flat[where[t, q]] += pulls[t, q]
+
+
+@njit(**_ON)
+def carried_by(W: i2, R: i2, cell: i1, over: i2, part: f2, N: n, w: n):
+    fold = over.shape[1]
+    for i in prange(N):
+        over[i, 0], part[i, 0], total, have = cell[i], F(1.0) / F(fold), F(1.0) / F(fold), 1
+        for q in range(w):
+            b, z = cell[W[i, q]], 0
+            while z < have and over[i, z] != b:
+                z += 1
+            if z == fold:
+                continue
+            if z == have:
+                over[i, z], part[i, z] = b, F(0.0)
+                have += 1
+            c = F(1.0) / (F(fold) + np.exp2(F((R[i, q] >> 16) & 0xffff) * F(1.0 / 2048.0)))
+            part[i, z] += c
+            total += c
+        for z in range(fold):
+            if z < have:
+                part[i, z] /= total
+            else:
+                over[i, z], part[i, z] = cell[i], F(0.0)
+
+
+@njit(**_ON)
+def pass_on(g: f2, above: f2, over: i2, part: f2, N: n):
+    for i in prange(N):
+        x_, y_ = g[i, 0], g[i, 1]
+        for q in range(over.shape[1]):
+            x_ += part[i, q] * above[over[i, q], 0]
+            y_ += part[i, q] * above[over[i, q], 1]
+        g[i, 0], g[i, 1] = x_, y_
+
+
+@njit(**_ON)
+def order_step(Y: f2, g: f2, beyond: f2, v: f2, radius: f1, pace: f1, N: n, typical: x, keep: x, soft: x):
+    weight, rate, more = pace[0], pace[1], len(beyond) > 0
+    for i in prange(N):
+        unit = np.exp(min(radius[i], typical))
+        a = F(-2.0) * weight * unit
+        x_, y_ = a * (g[i, 0] + (beyond[i, 0] if more else F(0.0))), a * (g[i, 1] + (beyond[i, 1] if more else F(0.0)))
+        c = (F(1.0) - keep) / (soft + np.sqrt(x_ * x_ + y_ * y_))
+        v[i, 0], v[i, 1] = keep * v[i, 0] + c * x_, keep * v[i, 1] + c * y_
+        Y[i, 0] += rate * unit * v[i, 0]
+        Y[i, 1] += rate * unit * v[i, 1]
+        g[i, 0] = g[i, 1] = F(0.0)

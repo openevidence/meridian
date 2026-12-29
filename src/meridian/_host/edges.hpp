@@ -3,6 +3,7 @@
 #pragma once
 #include "array.hpp"
 #include "packet.hpp"
+#include "kernel.hpp"
 
 namespace meridian::edges {
 constexpr U mask=0x00ffffffu, short_mask=0x000fffffu;
@@ -101,7 +102,7 @@ inline void pull(const XY* y,XY x,const Row& row,I lo,I hi,float* sx,float* sy) 
             I at=block+j;
             XY p=y[row.id<packed>(at)];
             float dx=x.x-p.x,dy=x.y-p.y;
-            float f=weight(row.code<packed>(at))/(1.f+dx*dx+dy*dy);
+            float f=weight(row.code<packed>(at))/(1.f+(dx*dx+dy*dy)*kernel::flat);
             sx[j]+=f*dx;
             sy[j]+=f*dy;
         }
@@ -149,7 +150,7 @@ inline void pull(const XY* y,const Row& row,I lo,I hi,Points z,Points& f) {
         }
         V w=_mm512_cvtepi32_ps(code)*val(1.f/65535.f);
         V x=z.x-p.x,v=z.y-p.y;
-        V strength=(w*w)/(val(1)+x*x+v*v);
+        V strength=(w*w)/(val(1)+(x*x+v*v)*val(kernel::flat));
         f.x+=strength*x; f.y+=strength*v;
     }
 }
@@ -178,6 +179,30 @@ static void attract(const Call& a) {
     for(I i=0;i<n;i+=256) {
         int end=int(min(i+256,I(n)));
         kernel(y,g,out,factor,int(i),end);
+    }
+}
+
+// The mean of a force over a row and the rows nearest to it, the first of
+// its edges. Of its own force the row keeps a part, and more the less it is
+// one of them. x, y, s: sums of the differences and of their squares; d2: how
+// far its force is from the mean of theirs; usual: how far that of one of
+// them would be, from their variance.
+static void among(const Call& a) {
+    const int n=a.n(0),k=a.n(1),near=a.n(2); const float own=a.f(3);
+    require(near>0 && near<=k);
+    auto force=a[0].xy(n); auto id=a[1].read<int>(I(n)*k); auto out=a[2].out_xy(n);
+    const U bits=endpoint_mask(n); const float m=float(near);
+    #pragma omp parallel for num_threads(a.threads) schedule(static)
+    for(int i=0;i<n;i++) {
+        const auto f=force[i];
+        float x=0.f,y=0.f,s=0.f;
+        for(int j=0;j<near;j++) {
+            const auto& g=force[U(id[I(i)*k+j])&bits]; const float u=g.x-f.x,v=g.y-f.y;
+            x+=u;y+=v;s+=u*u+v*v;
+        }
+        const float d2=(x/m)*(x/m)+(y/m)*(y/m),usual=near>1?max(s/m-d2,0.f)*(m+1.f)/(m-1.f):0.f;
+        const float part=(1.f-own)*(d2>usual?usual/d2:1.f)/(m+1.f);
+        out[i]={f.x+part*x,f.y+part*y};
     }
 }
 
@@ -262,7 +287,7 @@ __attribute__((noinline)) static void distant(const XY* y,const Far& links,XY* o
             } else ids=_mm512_maskz_loadu_epi32(m,links.to+idx);
             auto z=points(y,ids,m);
             V u=x-z.x,w=v-z.y,weight=load(weights+j,m);
-            V g=_mm512_maskz_div_ps(m,weight,load(widths+j,m)+u*u+w*w);
+            V g=_mm512_maskz_div_ps(m,weight,load(widths+j,m)+(u*u+w*w)*val(kernel::flat));
             fx+=u*g; fy+=w*g; total+=weight;
         }
         for(I j=links.offsets[i];j<links.offsets[i+1];j+=lanes) {
@@ -279,7 +304,7 @@ __attribute__((noinline)) static void distant(const XY* y,const Far& links,XY* o
             auto z=points(y,ids,m);
             V u=x-z.x,w=v-z.y;
             Mask used=_mm512_mask_cmp_ps_mask(m,weight,V{},_CMP_NEQ_UQ);
-            V g=_mm512_maskz_div_ps(used,weight,width+u*u+w*w);
+            V g=_mm512_maskz_div_ps(used,weight,width+(u*u+w*w)*val(kernel::flat));
             fx+=u*g; fy+=w*g; total+=weight;
         }
         out[i]={scale*sum(fx),scale*sum(fy)};
@@ -318,7 +343,7 @@ static void attract_far(const Call& a) {
         links.each(i,[&](int j,int lev) {
             float w=half*links.active[lev];
             float dx=c.x-y[j].x,dy=c.y-y[j].y;
-            float f=w/(links.width2[lev]+dx*dx+dy*dy);
+            float f=w/(links.width2[lev]+(dx*dx+dy*dy)*kernel::flat);
             fx+=f*dx; fy+=f*dy; sum+=w;
         });
         out[i]={fx*scale,fy*scale};
@@ -328,6 +353,7 @@ static void attract_far(const Call& a) {
 
 static bool execute(Name name,const Call& a) {
     if(name=="attract") attract(a);
+    else if(name=="among") among(a);
     else if(name=="attract_far") attract_far(a);
     else if(name=="fold_edges") fold(a);
     else if(name=="fold_far") fold_far(a);

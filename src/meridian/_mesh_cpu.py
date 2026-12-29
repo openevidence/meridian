@@ -7,8 +7,10 @@ import numpy as np
 from scipy import fft
 
 from . import _host
+from ._kernel import smooth
 
 _PACKET = 8  # float values in one AVX2 register
+DEGREE = 3   # of the polynomial within the range of the direct pairs (`_kernel.smooth`): a smoother one is steeper there, and cubic splines at 4 spacings carry it less well
 
 
 def _pack(kernel, workers, packed=None):
@@ -106,8 +108,8 @@ def tail_bounds(y, start, budget):
     return dict(zip(ranks, zip(edges, edges[len(ranks):])))
 
 
-def green(shape, squared, spacing, order, decay, *, storage=None):
-    """Build directly in cosine-transform order with one bounded tile.
+def green(shape, squared, unit, order, inverse, *, storage=None):
+    """What the mesh carries of K, or of the rows held (see `_kernel.smooth`), at the lattice offsets, in cosine-transform order. unit: 1 / a of the squared spacing.
 
     The kernel only depends on the squared radius. Generating the two
     axes in the opposite order removes a grid-sized transpose and leaves
@@ -116,19 +118,22 @@ def green(shape, squared, spacing, order, decay, *, storage=None):
     m, n = shape
     out = np.empty((n + 1, m + 1), dtype=np.float32) if storage is None else storage[:n + 1]
     height = max(1, (1 << 18) // (m + 1))  # 1 MiB per float32 tile
-    h2, exponent = np.float32(spacing * spacing), np.float32(-order)
+    power = np.empty((min(height, n + 1), m + 1), np.float32)
     for i in range(0, n + 1, height):
         block = out[i:i + height]
-        start = squared[i:i + len(block), None]
-        np.add(start, squared[None, :m + 1], out=block)
-        block *= h2
+        np.add(squared[i:i + len(block), None], squared[None, :m + 1], out=block)
+        block *= np.float32(unit)
         block += np.float32(1)
-        if decay:
-            z = np.float32(-decay) * block
-            factor = -np.expm1(z) if order == 1 else 1 - np.exp(z) * (1 - z)
-        np.power(block, exponent, out=block)
-        if decay:
-            block *= factor
+        root = np.sqrt(block, out=power[:len(block)])
+        for _ in range(order):
+            root *= block
+        np.reciprocal(root, out=block)
+    if 0 < inverse < 1:
+        # Direct pairs only reach a few sites.
+        reach = int(math.sqrt((1 / inverse - 1) / unit)) + 1
+        near = out[:reach, :reach]
+        i, j = np.ogrid[:near.shape[0], :near.shape[1]]
+        near[...] = smooth(1.0 + unit * (i * i + j * j), inverse, order, DEGREE)
     return out.T
 
 
@@ -182,9 +187,7 @@ class Mesh:
     """
 
     def __init__(self):
-        self.storage = None
-        self.start = self.pending = 0
-        self.strips = [None, None]
+        self.storage = self.strip = None
 
     def _space(self, size):
         if self.storage is None or self.storage.size < size:
@@ -192,38 +195,24 @@ class Mesh:
             self.storage = np.empty(size, np.complex64)
 
     def _field(self, index, rows, width):
-        begin = self.start + index * rows * width
+        begin = index * rows * width
         return self.storage[begin:begin + rows * width].reshape(rows, width)
 
-    def begin(self, rows, cols, two_filters, save_first):
-        """Size one slab from the overlapping lifetimes of both densities.
-
-        In a two-filter pass, two full complex spectra are live at once.
-        When both trial images must survive, only the real rectangle at
-        the start of the first field remains live during the second FFT.
-        Round its size up to the next whole complex word, never down.
-        """
-        self.start = 0
-        self.pending = (rows * cols + 1) // 2 if save_first else 0
+    def begin(self, rows, cols, fields):
+        """One slab for this many fields at a time."""
         packet = _host.invoke("fourier_support", (), (rows, cols))
-        size = rows * (cols + (_PACKET if packet else 1))
-        self._space(size + max(size if two_filters else 0, self.pending))
+        self._space(fields * rows * (cols + (_PACKET if packet else 1)))
 
-    @staticmethod
-    def _reserve(pool, index, n, m):
-        if pool[index] is None or pool[index].size < n * m:
-            pool[index] = None
-            pool[index] = np.empty(n * m, np.complex64)
-        return pool[index][:n * m].reshape(n, m)
+    def _lines(self, n, m):
+        if self.strip is None or self.strip.size < n * m:
+            self.strip = None
+            self.strip = np.empty(n * m, np.complex64)
+        return self.strip[:n * m].reshape(n, m)
 
     def retain(self, live):
-        """Pin the real part for the next pass, or detach the final slab."""
-        if self.pending:
-            self.start, self.pending = self.pending, 0
-        else:
-            live.append(self.storage)
-            self.storage = None
-            self.start = 0
+        """Detach the slab: its field outlives the next pass."""
+        live.append(self.storage)
+        self.storage = None
 
     def recycle(self, live):
         for storage in live:
@@ -231,45 +220,35 @@ class Mesh:
                 self.storage = storage
         live.clear()
 
-    def prepare(self, shape, squared, spacing, order, decay, sharpen, workers):
+    def prepare(self, shape, squared, unit, order, inverse, sharpen, workers):
         """Use one allocation through radius, cosine transform and packet packing."""
         m, n = shape
         storage = None
         if _host.invoke("fourier_support", (), (m, n), workers):
             storage = np.empty((n + _PACKET, m + 1), np.float32)
-        values = green(shape, squared, spacing, order, decay, storage=storage)
+        values = green(shape, squared, unit, order, inverse, storage=storage)
         kernel = spectrum(values, sharpen(m), workers, sharpen(n), consume=True)
         return kernel if storage is None else _pack(kernel, workers, storage)
 
-    def _packet(self, index, m, n):
-        storage = self._field(index, m, n + _PACKET).view(np.float32)
-        image = storage.ravel()[:m * n].reshape(m, n)
-        return storage, image
-
-    def _apply(self, rho, kernel, second, workers, slot=0):
+    def _apply(self, rho, kernel, workers, slot):
         m, n = rho.shape
-        primary, p = self._packet(slot, m, n)
-        if not np.shares_memory(p, rho):
-            p[:] = rho
-        extra, q = self._packet(1, m, n) if second is not None else (None, None)
-
-        def packed(k):
-            if k is None or k.shape == (n + _PACKET, m + 1):
-                return k
-            if k.shape != (n + 1, m + 1):
-                raise ValueError("incompatible convolution dimensions")
-            return _pack(k, workers)
-
-        args = primary, extra, packed(kernel), packed(second)
-        if not _host.invoke("convolve", args, (m, n), workers):
+        storage = self._field(slot, m, n + _PACKET).view(np.float32)
+        image = storage.ravel()[:m * n].reshape(m, n)
+        if not np.shares_memory(image, rho):
+            image[:] = rho
+        if kernel.shape == (n + 1, m + 1):
+            kernel = _pack(kernel, workers)
+        elif kernel.shape != (n + _PACKET, m + 1):
+            raise ValueError("incompatible convolution dimensions")
+        if not _host.invoke("convolve", (storage, kernel), (m, n), workers):
             raise ValueError("incompatible convolution buffers")
-        return (p,) if extra is None else (p, q)
+        return image
 
     def density(self, rows, cols=None, slot=0):
         cols = rows if cols is None else cols
         packet = _host.invoke("fourier_support", (), (rows, cols))
         pitch = cols + (_PACKET if packet else 1)
-        self._space(self.start + (slot + 1) * rows * pitch)
+        self._space((slot + 1) * rows * pitch)
         field = self._field(slot, rows, pitch)
         rho = field.view(np.float32).ravel()[:rows * cols].reshape(rows, cols)
         rho.fill(0)
@@ -281,42 +260,36 @@ class Mesh:
         n = width - 1
         return field.ravel().view(np.float32)[:rows * n].reshape(rows, n)
 
-    def convolve(self, rho, kernel, second, workers, slot=0):
+    def convolve(self, rho, kernel, workers, slot=0):
+        """The density in a slot, convolved in place."""
         m, n = rho.shape
-        count = 1 if second is None else 2
         packet = _host.invoke("fourier_support", (), (m, n), workers)
-        if slot and (not packet or second is not None):
-            raise ValueError("a secondary input needs its own one-filter packet")
-        self._space(self.start + (count + slot) * m * (n + (_PACKET if packet else 1)))
+        self._space((slot + 1) * m * (n + (_PACKET if packet else 1)))
         if packet:
-            return self._apply(rho, kernel, second, workers, slot)
+            return self._apply(rho, kernel, workers, slot)
 
         # At most 16 MiB per transform strip, independent of map size.
         width = min(n + 1, max(1, (1 << 21) // (2 * m)))
         height = min(m, max(1, (1 << 21) // (2 * n)))
-        fields = [self._field(i, m, n + 1) for i in range(count)]
-        strips = [self._reserve(self.strips, i, width, 2 * m) for i in range(count)]
+        field, strip = self._field(slot, m, n + 1), self._lines(width, 2 * m)
         # Expand in reverse order so a complex output never overwrites an
         # unread real input. Invert in forward order for the same reason.
         bands = list(_bands(m, height, workers))
         for a, b, threads in reversed(bands):
-            fields[0][a:b] = fft.rfft(rho[a:b], n=2 * n, workers=threads)
+            field[a:b] = fft.rfft(rho[a:b], n=2 * n, workers=threads)
         for a, b, threads in _bands(n + 1, width, workers):
-            x = strips[0][:b-a]
-            x[:, :m] = fields[0][:, a:b].T
+            x = strip[:b-a]
+            x[:, :m] = field[:, a:b].T
             x[:, m:] = 0
             f = fft.fft(x, overwrite_x=True, workers=threads)
-            for j in range(count - 1, -1, -1):
-                y = strips[j][:b-a] if j else f
-                # The quarter spectrum is even: frequencies m through
-                # 2m-1 receive coefficients m through 1 in reverse.
-                weights = (second if j else kernel)[a:b]
-                np.multiply(f[:, :m], weights[:, :m], out=y[:, :m])
-                np.multiply(f[:, m:], weights[:, :0:-1], out=y[:, m:])
-                z = fft.ifft(y, overwrite_x=True, workers=threads)
-                fields[j][:, a:b] = z[:, :m].T
-        for field in fields:
-            grid = self.real(field)
-            for a, b, threads in bands:
-                grid[a:b] = fft.irfft(field[a:b], n=2 * n, workers=threads)[:, :n]
-        return tuple(map(self.real, fields))
+            # The quarter spectrum is even: frequencies m through
+            # 2m-1 receive coefficients m through 1 in reverse.
+            weights = kernel[a:b]
+            f[:, :m] *= weights[:, :m]
+            f[:, m:] *= weights[:, :0:-1]
+            z = fft.ifft(f, overwrite_x=True, workers=threads)
+            field[:, a:b] = z[:, :m].T
+        grid = self.real(field)
+        for a, b, threads in bands:
+            grid[a:b] = fft.irfft(field[a:b], n=2 * n, workers=threads)[:, :n]
+        return grid

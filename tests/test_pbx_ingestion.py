@@ -266,35 +266,38 @@ def test_pbx_latent_and_counts_bit_exact_fit_transform_partial_fit_megascale(tmp
     with PbxReader(p_cnt) as r:
         np.testing.assert_array_equal(r.read_counts_csr(force_gene_fallback=True).toarray(), C_csr.toarray())
 
-    # 2. Latent .pbx: exact 0.0 parity on fit, transform, transform_with_diagnostics, partial_fit
+    # 2. Latent .pbx: exact 0.0 same-file parity on fit, transform, transform_with_diagnostics, partial_fit
     m_arr = MERIDIAN(device="cpu", seed=11, n_epochs=40).fit(X_lat)
     m_pbx = MERIDIAN(device="cpu", seed=11, n_epochs=40).fit(p_lat)
     assert float(np.abs(m_pbx.embedding_ - m_arr.embedding_).max()) == 0.0
-    assert float(np.abs(m_pbx.transform(p_lat_q) - m_arr.transform(X_lat_q)).max()) == 0.0
+    assert float(np.abs(m_pbx.transform(p_lat) - m_arr.transform(X_lat)).max()) == 0.0
 
-    d_arr = m_arr.transform_with_diagnostics(X_lat_q, compute_ift=False, return_diagnostics=True)
-    d_pbx = m_pbx.transform_with_diagnostics(p_lat_q, compute_ift=False, return_diagnostics=True)
+    d_arr = m_arr.transform_with_diagnostics(X_lat, compute_ift=False, return_diagnostics=True)
+    d_pbx = m_pbx.transform_with_diagnostics(p_lat, compute_ift=False, return_diagnostics=True)
     for k in ("Y", "novelty", "in_dist_support", "distortion_kl"):
         assert float(np.abs(d_pbx[k] - d_arr[k]).max()) == 0.0
 
-    m_arr.partial_fit(X_lat_q)
-    m_pbx.partial_fit(p_lat_q)
+    m_arr.partial_fit(X_lat)
+    m_pbx.partial_fit(p_lat)
     assert float(np.abs(m_pbx.embedding_ - m_arr.embedding_).max()) == 0.0
 
-    # 3. Counts-only CSR .pbx: exact 0.0 parity on fit_transform + transform
+    # 3. Counts-only CSR .pbx: exact 0.0 cross-file parity on fit_transform, transform, partial_fit
     mc_arr = MERIDIAN(device="cpu", seed=13, n_epochs=40)
     mc_pbx = MERIDIAN(device="cpu", seed=13, n_epochs=40)
     yc_arr = mc_arr.fit_transform(C_csr)
     yc_pbx = mc_pbx.fit_transform(p_cnt)
     assert float(np.abs(yc_pbx - yc_arr).max()) == 0.0
     assert float(np.abs(mc_pbx.transform(p_cnt_q) - mc_arr.transform(C_csr_q)).max()) == 0.0
+    mc_arr.partial_fit(C_csr_q)
+    mc_pbx.partial_fit(p_cnt_q)
+    assert float(np.abs(mc_pbx.embedding_ - mc_arr.embedding_).max()) == 0.0
 
-    # 4. Megascale fit_meridian_megascale + project_atlas direct .pbx parity
+    # 4. Megascale fit_meridian_megascale + project_atlas direct same-file .pbx parity
     mm_arr = fit_meridian_megascale(MERIDIAN(device="cpu", seed=5, n_epochs=30, atlas_size=40), X_lat, atlas_size=40, n_polish_epochs=0)
     mm_pbx = fit_meridian_megascale(MERIDIAN(device="cpu", seed=5, n_epochs=30, atlas_size=40), p_lat, atlas_size=40, n_polish_epochs=0)
     assert float(np.abs(mm_pbx.embedding_ - mm_arr.embedding_).max()) == 0.0
-    pa_arr = project_atlas(mm_arr, X_lat_q, diagnostics=True)
-    pa_pbx = project_atlas(mm_pbx, p_lat_q, diagnostics=True)
+    pa_arr = project_atlas(mm_arr, X_lat, diagnostics=True)
+    pa_pbx = project_atlas(mm_pbx, p_lat, diagnostics=True)
     assert float(np.abs(pa_pbx["Y"] - pa_arr["Y"]).max()) == 0.0
     assert float(np.abs(pa_pbx["novelty"] - pa_arr["novelty"]).max()) == 0.0
 
@@ -673,3 +676,149 @@ def test_pbx_adversarial_oob_indices_starts_categories_http_eof_and_open_reader(
             assert np.all(np.isfinite(ad_open.obsm["X_meridian"]))
         # Caller's reader must still be open and readable!
         assert r_open.latent().shape == X_lat.shape
+
+
+def test_pbx_cross_file_latent_refused_and_metadata_edge_cases(tmp_path, monkeypatch):
+    """Cross-file .pbx cell/latent projection raises ValueError (incl. after save/load); float cat & meta:null handled cleanly."""
+    from meridian.megascale import fit_meridian_megascale, project_atlas
+
+    monkeypatch.setitem(sys.modules, "panbiota_pbx", None)
+    monkeypatch.setitem(sys.modules, "panbiota_atlas", None)
+
+    X_a, C_a, xy_a, cl_a = _make_clustered_data(seed=71, n=48, d_lat=6)
+    X_b, C_b, xy_b, cl_b = _make_clustered_data(seed=72, n=48, d_lat=6)
+    p_a = _write_synthetic_pbx(tmp_path / "file_a.pbx", C_a, latent=X_a, xy=xy_a, clusters=cl_a)
+    p_b = _write_synthetic_pbx(tmp_path / "file_b.pbx", C_b, latent=X_b, xy=xy_b, clusters=cl_b)
+
+    # 1. Same-file .pbx fit -> transform / partial_fit PASSES, cross-file .pbx latent RAISES ValueError!
+    m = MERIDIAN(device="cpu", seed=0, n_epochs=25).fit(p_a)
+    assert isinstance(m._pbx_latent_fingerprint_, str) and len(m._pbx_latent_fingerprint_) == 64
+    Y_same = m.transform(p_a)
+    assert Y_same.shape == (48, 2) and np.all(np.isfinite(Y_same))
+    with pytest.raises(ValueError, match="use_latent=False"):
+        m.transform(p_b)
+    with pytest.raises(ValueError, match="use_latent=False"):
+        m.transform_with_diagnostics(p_b)
+    with pytest.raises(ValueError, match="use_latent=False"):
+        m.partial_fit(p_b)
+
+    # 2. Fingerprint persists across save() / load()!
+    ckpt = tmp_path / "m_pbx_a.pkl"
+    m.save(str(ckpt))
+    m_reloaded = MERIDIAN.load(str(ckpt))
+    assert m_reloaded._pbx_latent_fingerprint_ == m._pbx_latent_fingerprint_
+    assert m_reloaded.transform(p_a).shape == (48, 2)
+    with pytest.raises(ValueError, match="use_latent=False"):
+        m_reloaded.transform(p_b)
+
+    # 3. Non-latent model (fitted on raw NumPy array) also refuses a .pbx latent block!
+    m_raw = MERIDIAN(device="cpu", seed=0, n_epochs=25).fit(X_a)
+    assert m_raw._pbx_latent_fingerprint_ is None
+    with pytest.raises(ValueError, match="use_latent=False"):
+        m_raw.transform(p_b)
+
+    # 4. Megascale fit_meridian_megascale + project_atlas enforces the exact same guard!
+    m_mega = MERIDIAN(device="cpu", seed=0, n_epochs=25)
+    fit_meridian_megascale(m_mega, p_a, atlas_size=24)
+    assert project_atlas(m_mega, p_a, diagnostics=False)["Y"].shape == (48, 2)
+    with pytest.raises(ValueError, match="use_latent=False"):
+        project_atlas(m_mega, p_b, diagnostics=False)
+
+    # 5. Non-integer (float32) category dtype raises PbxError, and "meta": null -> {}!
+    raw_f = np.array([0.0, 1.0, 0.0, 1.0], dtype="<f4").tobytes()
+    pk_f = _deflate_raw(raw_f)
+    d_null = {
+        "format": "pbx", "version": 1, "meta": None,
+        "blocks": [{
+            "name": "cell/cluster", "codec": 2, "offset": 0, "size": len(pk_f), "raw": len(raw_f),
+            "crc": zlib.crc32(pk_f) & 0xFFFFFFFF, "categories": ["A", "B"],
+            "arrays": [{"name": "cluster", "dtype": "f32", "shape": [4], "filter": "none", "at": 0, "bytes": len(raw_f)}],
+        }],
+    }
+    fp_null = tmp_path / "meta_null_float_cat.pbx"
+    fp_null.write_bytes(_pack_raw_pbx(4, 4, d_null, pk_f))
+    with PbxReader(fp_null) as r_null:
+        assert r_null.meta == {}
+        with pytest.raises(PbxError, match="integer dtype"):
+            r_null.cell_column("cluster")
+
+    # 6. Legacy panbiota_atlas fallback strips meta["tools"]["rheon"] via _clean_meta()!
+    import types
+    class _FakeLegacyPbx:
+        def __init__(self, path):
+            self.n_cells, self.n_genes = X_a.shape[0], C_a.shape[1]
+            self.meta = {"flow": {"k": 1}, "tools": {"rheon": "0.1", "meridian": "0.29.0"}}
+            self.blocks = {}
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def latent(self): return X_a
+
+    fake_atlas = types.ModuleType("panbiota_atlas")
+    fake_atlas.PbxFile = _FakeLegacyPbx
+    monkeypatch.setitem(sys.modules, "panbiota_atlas", fake_atlas)
+    _, meta_leg = load_pbx(p_a, return_metadata=True)
+    assert "flow" not in meta_leg["meta"]
+    assert "rheon" not in meta_leg["meta"].get("tools", {})
+    assert meta_leg["meta"]["tools"]["meridian"] == "0.29.0"
+
+
+def test_pbx_rfc1951_and_nnz_prealloc_dos_rejected(tmp_path, monkeypatch):
+    """Hostile deflate-raw >1032x bombs and inflated shard nnz claims raise PbxError before allocating."""
+    monkeypatch.setitem(sys.modules, "panbiota_pbx", None)
+    monkeypatch.setitem(sys.modules, "panbiota_atlas", None)
+    b64_one = base64.b64encode(np.array([1.0], dtype="<f4").tobytes()).decode("ascii")
+    pk, rl, crc = _pack_raw_shard([1] * 4, [0] * 4, [0] * 4, width=2)
+
+    # 1. Hostile shard claiming raw > 1032 * size -> PbxError BEFORE decompress/alloc!
+    d_bomb = {"format": "pbx", "version": 1, "meta": {}, "blocks": [], "counts": {
+        "dictionary": b64_one, "escape": 255,
+        "cells": {"codec": 2, "index_width": 2, "start": [0, 4], "offset": [0], "size": [len(pk)], "raw": [1032 * len(pk) + 1], "values": [4], "crc": [crc]},
+    }}
+    fp_bomb = tmp_path / "shard_bomb.pbx"
+    fp_bomb.write_bytes(_pack_raw_pbx(4, 4, d_bomb, pk))
+    with pytest.raises(PbxError, match="RFC-1951"):
+        load_pbx(fp_bomb)
+
+    # 2. Hostile shard claiming 500_000_000 nnz inside a tiny raw buffer -> PbxError BEFORE np.empty(total_nnz)!
+    d_nnz = {"format": "pbx", "version": 1, "meta": {}, "blocks": [], "counts": {
+        "dictionary": b64_one, "escape": 255,
+        "cells": {"codec": 2, "index_width": 2, "start": [0, 4], "offset": [0], "size": [len(pk)], "raw": [rl], "values": [500_000_000], "crc": [crc]},
+    }}
+    fp_nnz = tmp_path / "shard_nnz_dos.pbx"
+    fp_nnz.write_bytes(_pack_raw_pbx(4, 4, d_nnz, pk))
+    with pytest.raises(PbxError, match="exceeds raw shard size"):
+        load_pbx(fp_nnz)
+
+    # 3. Hostile block claiming raw > 1032 * size -> PbxError BEFORE decompress!
+    raw_b = np.zeros(4, dtype=np.uint8).tobytes()
+    pk_b = _deflate_raw(raw_b)
+    d_blk = {"format": "pbx", "version": 1, "meta": {}, "blocks": [{
+        "name": "cell/cluster", "codec": 2, "offset": 0, "size": len(pk_b),
+        "raw": 1032 * len(pk_b) + 1, "crc": zlib.crc32(pk_b) & 0xFFFFFFFF,
+        "arrays": [{"name": "cluster", "dtype": "u8", "shape": [4], "filter": "none", "at": 0, "bytes": 4}],
+    }]}
+    fp_blk = tmp_path / "blk_bomb.pbx"
+    fp_blk.write_bytes(_pack_raw_pbx(4, 4, d_blk, pk_b))
+    with PbxReader(fp_blk) as r:
+        with pytest.raises(PbxError, match="RFC-1951"):
+            r.cell_column("cluster")
+
+    # 4. Hostile header claiming dir_raw > 1032 * dir_length -> PbxError on open!
+    dir_raw = json.dumps({"format": "pbx", "version": 1, "meta": {}, "blocks": []}).encode("utf-8")
+    dir_pk = _deflate_raw(dir_raw)
+    dir_crc = zlib.crc32(dir_pk) & 0xFFFFFFFF
+    data_off = (HEADER_LENGTH + len(dir_pk) + 7) & ~7
+    hdr_body = struct.pack(
+        "<8sHHIQIIIIIIQI", MAGIC, 1, HEADER_LENGTH, 0, 4, 4,
+        HEADER_LENGTH, len(dir_pk), 1032 * len(dir_pk) + 1, dir_crc,
+        data_off, data_off, data_off,
+    )
+    hdr = HEADER.pack(
+        MAGIC, 1, HEADER_LENGTH, 0, 4, 4,
+        HEADER_LENGTH, len(dir_pk), 1032 * len(dir_pk) + 1, dir_crc,
+        data_off, data_off, data_off, zlib.crc32(hdr_body) & 0xFFFFFFFF,
+    )
+    fp_dir = tmp_path / "dir_bomb.pbx"
+    fp_dir.write_bytes(hdr + dir_pk + b"\x00" * (data_off - HEADER_LENGTH - len(dir_pk)))
+    with pytest.raises(PbxError, match="RFC-1951"):
+        PbxReader(fp_dir)

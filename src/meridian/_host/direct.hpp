@@ -1,9 +1,11 @@
-// Cauchy short-range completion and direct sums for samples outside the
-// finite mesh. Preserve the mesh's cut, expansion and special self terms.
+// Direct pairs that complete the open part of the push on a mesh, all
+// pairs of a small map, and whole sums for rows outside the mesh.
 #pragma once
 #include "field.hpp"
+#include "kernel.hpp"
 #include "packet.hpp"
 namespace meridian::direct {
+using kernel::cauchy;using kernel::flat;using kernel::taylor1;using kernel::taylor2;
 
 inline int cell(float y,float zero,float inv,int n) {
     float t=(y-zero)*inv;
@@ -31,30 +33,20 @@ static void reorder(const Call& a) {
     }
 }
 
-template<class T>
-#if defined(__GNUC__)
-__attribute__((always_inline))
-#endif
-inline void exp16_inplace(T& t) {
-    // Sixth-order expansion of exp(t), squared four times.
-    T e=1.f+t*(1.f+t*(.5f+t*(1.f/6.f+t*(1.f/24.f+t*(1.f/120.f+t*(1.f/720.f))))));
-    e*=e; e*=e; e*=e; e*=e;
-    t=e;
-}
-inline float exp16(float t) { exp16_inplace(t); return t; }
+// The cells of the direct pairs. T is s at the edge of their range, where
+// the open part is the kernel itself: edge1 = T^-3/2, edge2 = T^-5/2.
 struct Cells {
     const int* end;
     int nc;
-    float x,y,inv,rc2,alpha,down,self;
-    Cells(const Buffer& ranges,const Buffer& origin,int n,float reach,float sharp)
-            :Cells(origin,n,reach,sharp) {
+    float x,y,inv,near,edge1,edge2;
+    Cells(const Buffer& ranges,const Buffer& origin,int n,float reach):Cells(origin,n,reach) {
         end=ranges.opt<int>(I(n)*n);
     }
-    Cells(const Buffer& origin,int n,float reach,float sharp):end(nullptr),nc(n) {
+    Cells(const Buffer& origin,int n,float reach):end(nullptr),nc(n) {
         auto box=origin.read<float>(3); x=box[0]; y=box[1];
         float radius=reach*box[2];
-        inv=1.f/radius;rc2=sq(radius);alpha=sharp/sq(box[2]);
-        down=-alpha/16.f;self=std::exp(-alpha);
+        inv=1.f/radius;near=1.f/(sq(radius)*flat);
+        edge1=near*std::sqrt(near);edge2=edge1*near;
     }
     int size() const { return end&&nc?end[I(nc)*nc-1]:0; }
     template<class Fn> inline void ranges(XY at,Fn fn) const {
@@ -66,109 +58,86 @@ struct Cells {
     }
 };
 
+// What a row gets: its gradient, the potential, the rows that it holds.
+// u: the weights of its partners, or none.
 struct Image {
-    XY *g,*gc;
-    float *p,*held,*pc;
-    const float *q;
-    Image(const Call& a,int j,int n) {
+    XY *g;
+    float *p,*held;
+    const float *u=nullptr;
+    Image(const Call& a,int j,int n,bool weighted=true) {
         g=a[j].out_xy(n);p=a[j+1].write<float>(n);held=a[j+2].opt_out<float>(n);
-        q=a[j+3].opt<float>(n);gc=a[j+4].optional_out_xy(n);pc=a[j+5].opt_out<float>(n);
-        require(!q || (gc && pc));
+        if(weighted) u=a[j+3].opt<float>(n);
     }
-    void clear(int i) const {
-        g[i]={0,0};p[i]=0;
-        if(held) held[i]=0;
-        if(q) { gc[i]={0,0};pc[i]=0; }
+    void add(int i,float fx,float fy,float pot,float rows,bool alone) const {
+        if(alone) { g[i]={0,0};p[i]=0;if(held) held[i]=0; }
+        p[i]+=pot;g[i].x-=2*fx;g[i].y-=2*fy;
+        if(held) held[i]+=rows;
     }
 };
 
-template<bool charged> MERIDIAN_MULTIVERSION static void pairs(
+template<bool weighted> MERIDIAN_MULTIVERSION static void pairs(
         const Image& out,const Cells& cells,const int* row,const XY* xy,
         const float* x,const float* z,int begin,int finish,bool alone) {
     for(int p=begin;p<finish;p++) {
         XY v=xy[p];
-        float fx=0,fy=0,pot=0,g2=0,gx=0,gy=0,pc=0;
+        float fx=0,fy=0,pot=0,rows=0;
         cells.ranges(v,[&](int lo,int hi) {
-            float ux=0,uy=0,s=0,h=0,a=0,b=0,c=0;
-            #pragma omp simd reduction(+:ux,uy,s,h,a,b,c)
+            float ux=0,uy=0,s=0,h=0;
+            #pragma omp simd reduction(+:ux,uy,s,h)
             for(int j=lo;j<hi;j++) {
-                float dx=v.x-x[j],dy=v.y-z[j],dd=sq(dx)+sq(dy),iv=1.f/(1.f+dd);
-                float e=dd<cells.rc2?exp16(cells.down*dd)*iv:0.f;
-                float w=e*(cells.alpha+iv);
-                s+=e;h+=w;ux+=w*dx;uy+=w*dy;
-                if constexpr(charged) { c+=out.q[j]*e; a+=out.q[j]*w*dx;b+=out.q[j]*w*dy; }
+                float dx=v.x-x[j],dy=v.y-z[j],t=1.f+(sq(dx)+sq(dy))*flat,w=1.f-t*cells.near;
+                auto l=cauchy(t);
+                bool in=w>0.f && j!=p;
+                float e=in?l.k-cells.edge1*taylor1(w):0.f,g=in?l.k*l.q-cells.edge2*taylor2(w):0.f;
+                h+=g;
+                if constexpr(weighted) { e*=out.u[j];g*=out.u[j]; }
+                s+=e;ux+=g*dx;uy+=g*dy;
             }
-            fx+=ux;fy+=uy;pot+=s;g2+=h;gx+=a;gy+=b;pc+=c;
+            fx+=ux;fy+=uy;pot+=s;rows+=h;
         });
-        int i=row[p];float w=cells.self;
-        if(alone) out.clear(i);
-        out.p[i]+=w*(pot-1.f);out.g[i].x-=2*w*fx;out.g[i].y-=2*w*fy;
-        if(out.held) out.held[i]+=w*(g2-cells.alpha-1.f);
-        if constexpr(charged) {
-            out.pc[i]+=w*(pc-out.q[p]);out.gc[i].x-=2*w*gx;out.gc[i].y-=2*w*gy;
-        }
+        out.add(row[p],fx,fy,pot,rows,alone);
     }
 }
-// A wide masked traversal avoids scalar cleanup for three short ranges
-// per point. Keep the same polynomial and charge weights in every lane.
 #if MERIDIAN_PACKET
 #pragma GCC push_options
 #pragma GCC target("avx512f,avx512dq,avx512bw,avx512vl,fma")
 namespace wide {
 using namespace packet;
-using Vec=V;
-template<bool charged>
+
+// The sums of one row over strips of its neighbours, whole packets with a
+// masked tail. Every lane has the same polynomials as the portable loop.
+struct Sums {
+    V x,y,near,edge1,edge2,s{},h{},fx{},fy{};
+    Sums(float px,float py,const Cells& c):x(val(px)),y(val(py)),near(val(c.near)),edge1(val(c.edge1)),edge2(val(c.edge2)) {}
+    template<bool weighted> MERIDIAN_INLINE void strip(const float* bx,const float* by,const float* u,I self,I lo,I hi) {
+        for(I j=lo;j<hi;j+=16) {
+            Mask m=prefix(hi-j);
+            if(U(self-j)<16) m&=~(1u<<(self-j));
+            V dx=x-load(bx+j,m),dy=y-load(by+j,m);
+            V t=1.f+(dx*dx+dy*dy)*flat,w=1.f-t*near;
+            Mask in=_mm512_mask_cmp_ps_mask(m,w,V{},_CMP_GT_OQ);
+            auto l=cauchy(t);
+            V e=_mm512_maskz_sub_ps(in,l.k,edge1*taylor1(w)),g=_mm512_maskz_sub_ps(in,l.k*l.q,edge2*taylor2(w));
+            h+=g;
+            if constexpr(weighted) { V q=load(u+j,m);e*=q;g*=q; }
+            s+=e;fx+=g*dx;fy+=g*dy;
+        }
+    }
+};
+template<bool weighted>
 __attribute__((noinline)) static void pairs(
         const Image& out,const Cells& cells,const int* row,const XY* xy,
         const float* x,const float* z,int begin,int finish,bool alone) {
-    Vec one=val(1),alpha=val(cells.alpha),down=val(cells.down),rc2=val(cells.rc2);
     for(int p=begin;p<finish;p++) {
-        XY v=xy[p];
-        int cx=cell(v.x,cells.x,cells.inv,cells.nc),cy=cell(v.y,cells.y,cells.inv,cells.nc);
-        Vec vx=val(v.x),vy=val(v.y),s{},h{},fx{},fy{},pc{},gx{},gy{};
-        for(int ci=max(cx-1,0);ci<=min(cx+1,cells.nc-1);ci++) {
-            I first=I(ci)*cells.nc+max(cy-1,0),last=I(ci)*cells.nc+min(cy+1,cells.nc-1);
-            int lo=first?cells.end[first-1]:0,hi=cells.end[last];
-            for(I j=lo;j<hi;j+=16) {
-                Mask m=prefix(hi-j);
-                Vec dx=vx-load(x+j,m),dy=vy-load(z+j,m);
-                Vec d=dx*dx+dy*dy;
-                __mmask16 use=_mm512_mask_cmp_ps_mask(m,d,rc2,_CMP_LT_OQ);
-                Vec iv=one/(one+d);
-                Vec e=down*d;
-                exp16_inplace(e);
-                e=_mm512_maskz_mul_ps(use,e,iv);
-                Vec w=e*(alpha+iv);
-                s+=e; h+=w;
-                fx+=w*dx;fy+=w*dy;
-                if constexpr(charged) {
-                    Vec q=load(out.q+j,m);
-                    Vec a=w*q;
-                    pc+=q*e;
-                    gx+=a*dx;gy+=a*dy;
-                }
-            }
-        }
-        int i=row[p];float w=cells.self;
-        if(alone) out.clear(i);
-        out.p[i]+=w*(sum(s)-1.f);out.g[i].x-=2*w*sum(fx);out.g[i].y-=2*w*sum(fy);
-        if(out.held) out.held[i]+=w*(sum(h)-cells.alpha-1.f);
-        if constexpr(charged) {
-            out.pc[i]+=w*(sum(pc)-out.q[p]);out.gc[i].x-=2*w*sum(gx);out.gc[i].y-=2*w*sum(gy);
-        }
+        Sums sums(xy[p].x,xy[p].y,cells);
+        cells.ranges(xy[p],[&](int lo,int hi) __attribute__((target("avx512f,avx512dq,avx512bw,avx512vl,fma"))) { sums.strip<weighted>(x,z,out.u,p,lo,hi); });
+        out.add(row[p],sum(sums.fx),sum(sums.fy),sum(sums.s),sum(sums.h),alone);
     }
-}
-inline V expfma(V t) {
-    V f=val(1.f/720.f);
-    f=_mm512_fmadd_ps(t,f,val(1.f/120.f));f=_mm512_fmadd_ps(t,f,val(1.f/24.f));
-    f=_mm512_fmadd_ps(t,f,val(1.f/6.f));f=_mm512_fmadd_ps(t,f,val(.5f));
-    f=_mm512_fmadd_ps(t,f,val(1.f));f=_mm512_fmadd_ps(t,f,val(1.f));
-    f*=f;f*=f;f*=f;f*=f;return f;
 }
 
 // Fused direct completion from raw row order. x strips, then y within x.
 struct Stripe {
-    const XY *xy; const Byte *far; const float *charge; int *row;
+    const XY *xy; const Byte *far; const float *weight; int *row;
     int n, nx, ny, parts;
     float x0,y0,sx,sy,r;
     float *x,*y,*q;
@@ -219,46 +188,22 @@ static void build(const Stripe& b) {
             int i=b.order[j];
             int at=--base[direct::cell(b.xy[i].y,b.y0,b.sy,b.ny)];
             b.row[at]=i;
-            b.x[at]=b.xy[i].x;b.y[at]=b.xy[i].y;b.q[at]=b.charge[i];
+            b.x[at]=b.xy[i].x;b.y[at]=b.xy[i].y;b.q[at]=b.weight[i];
         }
     }
 }
 // A passing pair has each coordinate strictly less than r apart.
 // Project its disk on both axes; rounding each endpoint and then
-// mapping it to a cell is monotone. The final d < r*r test, not
-// membership in the coarse square, determines the support.
-__attribute__((noinline)) static void pair_grad(
-        const Stripe& b,const Cells& c,float* pot,float* held,XY* grad_c,float* pot_c,int begin,int end) {
-    V one=val(1),alpha=val(c.alpha),down=val(c.down),rc2=val(c.rc2);
+// mapping it to a cell is monotone. The test s < T, not membership
+// in the coarse square, determines the support.
+__attribute__((noinline)) static void pair_grad(const Stripe& b,const Cells& c,const Image& out,int begin,int end) {
     for(int p=begin;p<end;p++) {
         float x=b.x[p],y=b.y[p];
         int left=direct::cell(x-b.r,b.x0,b.sx,b.nx),right=direct::cell(x+b.r,b.x0,b.sx,b.nx);
         int bottom=direct::cell(y-b.r,b.y0,b.sy,b.ny),top=direct::cell(y+b.r,b.y0,b.sy,b.ny);
-        V vx=val(x),vy=val(y),qi=val(b.q[p]);
-        V s{},h{},fx{},fy{},pc{};
-        for(int ci=left;ci<=right;ci++) {
-            int lo=b.offs[I(ci)*b.ny+bottom],hi=b.offs[I(ci)*b.ny+top+1];
-            for(I j=lo;j<hi;j+=16) {
-                Mask m=prefix(hi-j);
-                V dx=vx-load(b.x+j,m),dy=vy-load(b.y+j,m);
-                V d=dx*dx+dy*dy;
-                Mask use=_mm512_mask_cmp_ps_mask(m,d,rc2,_CMP_LT_OQ);
-                V iv=one/(one+d);
-                V e=_mm512_maskz_mul_ps(use,expfma(down*d),iv);
-                V z=e*(alpha+iv),qj=load(b.q+j,m);
-                s+=e; h+=z;
-                // finish() forms qi * grad + grad_c. Apply the same
-                // two-sided weight here without storing two gradients.
-                V t=z*(qi+qj);
-                pc=_mm512_fmadd_ps(e,qj,pc);
-                fx=_mm512_fmadd_ps(t,dx,fx);fy=_mm512_fmadd_ps(t,dy,fy);
-            }
-        }
-        int i=b.row[p];float scale=c.self;
-        pot[i]+=scale*(sum(s)-1.f);
-        pot_c[i]+=scale*(sum(pc)-b.q[p]);
-        grad_c[i].x-=2*scale*sum(fx);grad_c[i].y-=2*scale*sum(fy);
-        if(held)held[i]+=scale*(sum(h)-c.alpha-1.f);
+        Sums sums(x,y,c);
+        for(int ci=left;ci<=right;ci++) sums.strip<true>(b.x,b.y,b.q,p,b.offs[I(ci)*b.ny+bottom],b.offs[I(ci)*b.ny+top+1]);
+        out.add(b.row[p],sum(sums.fx),sum(sums.fy),sum(sums.s),sum(sums.h),false);
     }
 }
 // A step keeps values only at the original sites. When the cell
@@ -270,22 +215,21 @@ static void weighted(const Call& a){
     constexpr int q=2,w=4;
     int nx=num(I(nc)*q),ny=num(I(nc)*w);
     auto xy=a[0].xy(n);auto far=a[1].read<Byte>(n);
-    Cells c(a[2],nc,a.f(2),a.f(3));
-    auto charge=a[3].read<float>(n);auto pot=a[4].write<float>(n);
-    auto held=a[5].opt_out<float>(n);auto grad_c=a[6].out_xy(n);auto pot_c=a[7].write<float>(n);
+    Cells c(a[2],nc,a.f(2));
+    Image out(a,4,n,false);                // each brings the weight of the other itself
+    auto weight=a[3].read<float>(n);
     require(n>0 && nc>0 && I(nc)*nc<=INT32_MAX);
     int blocks=parts(n);
     auto data=scratch<float>(n,3);auto ids=scratch<int>(n,2);
     auto hist=scratch<int>(1,I(nx)*(ny+blocks)+1);
-    Stripe b{xy,far,charge,ids.get(),n,nx,ny,blocks,c.x,c.y,c.inv*q,c.inv*w,a.f(2)*a[2].read<float>(3)[2],
+    Stripe b{xy,far,weight,ids.get(),n,nx,ny,blocks,c.x,c.y,c.inv*q,c.inv*w,a.f(2)*a[2].read<float>(3)[2],
              data.get(),data.get()+n,data.get()+I(2)*n,hist.get(),ids.get()+n,hist.get()+I(nx)*ny+1};
     #pragma omp parallel num_threads(a.threads)
     {
         build(b);
         int used=b.offs[I(nx)*ny];
         #pragma omp for schedule(dynamic,1)
-        for(I i=0;i<used;i+=256)
-            pair_grad(b,c,pot,held,grad_c,pot_c,int(i),int(min(i+256,I(used))));
+        for(I i=0;i<used;i+=256) pair_grad(b,c,out,int(i),int(min(i+256,I(used))));
     }
 }
 
@@ -294,7 +238,7 @@ static void weighted(const Call& a){
 template<bool> struct Precision;
 template<> struct Precision<true> { using F=__m256; using A=__m512d; };
 template<> struct Precision<false> { using F=V; using A=V; };
-template<bool outside,bool charged>
+template<bool outside>
 __attribute__((noinline)) static void across(const Image& out,const XY* y,const int* far,
         const Byte* is_far,int cols,int first,int stop) {
     constexpr int lanes=outside?8:16;
@@ -306,59 +250,38 @@ __attribute__((noinline)) static void across(const Image& out,const XY* y,const 
         for(int l=0;l<count;l++) {
             auto v=y[outside?far[start+l]:start+l];x[l]=v.x;z[l]=v.y;
         }
-        A p{},h{},fx{},fy{},pc{},gx{},gy{};
+        A p{},h{},fx{},fy{};
         for(int k=0;k<cols;k++) {
             int j=outside?k:far[k];
             if constexpr(outside) if(is_far[j]) continue;
             F dx=x-y[j].x,dy=z-y[j].y;
-            F f=1.f/(1.f+dx*dx+dy*dy);
+            auto l=cauchy(1.f+(dx*dx+dy*dy)*flat);
             if constexpr(!outside) {
-                if(j>=start && j<start+lanes) f[j-start]=0.f;
+                if(j>=start && j<start+lanes) l.k[j-start]=0.f;
             }
-            F f2=f*f;
-            p+=__builtin_convertvector(f,A);h+=__builtin_convertvector(f2,A);
-            fx+=__builtin_convertvector(f2*dx,A);fy+=__builtin_convertvector(f2*dy,A);
-            if constexpr(charged) {
-                F q=out.q[j]*f;
-                pc+=__builtin_convertvector(q,A);
-                gx+=__builtin_convertvector(q*f*dx,A);gy+=__builtin_convertvector(q*f*dy,A);
-            }
+            F g=l.k*l.q;
+            h+=__builtin_convertvector(g,A);
+            if(out.u) { l.k*=out.u[j];g*=out.u[j]; }
+            p+=__builtin_convertvector(l.k,A);
+            fx+=__builtin_convertvector(g*dx,A);fy+=__builtin_convertvector(g*dy,A);
         }
-        for(int l=0;l<count;l++) {
-            I i=outside?far[start+l]:start+l;
-            out.p[i]+=float(p[l]);out.g[i].x-=float(2*fx[l]);out.g[i].y-=float(2*fy[l]);
-            if(out.held) out.held[i]+=float(h[l]);
-            if constexpr(charged) {
-                out.pc[i]+=float(pc[l]);out.gc[i].x-=float(2*gx[l]);out.gc[i].y-=float(2*gy[l]);
-            }
-        }
+        for(int l=0;l<count;l++) out.add(outside?far[start+l]:int(start)+l,float(fx[l]),float(fy[l]),float(p[l]),float(h[l]),false);
     }
 }
 
-// Rigid proposals have no fixed charge on the receiving end. The
-// charged term uses four source partials and appends the tail to the
-// first; the unweighted sum consumes one source at a time.
-__attribute__((noinline)) static void edge(const XY* q,const XY* s,const float* charge,
+// Rigid proposals: the rows outside the mesh at the new places.
+__attribute__((noinline)) static void edge(const XY* q,const XY* s,const float* weight,
         int m,float* out,int first,int stop) {
     constexpr int lanes=16;
     for(I start=first;start<stop;start+=lanes) {
         int count=int(min(I(lanes),stop-start));
-        V x{},y{},part[4]{};
+        V x{},y{},total{};
         for(int l=0;l<count;l++) { auto p=q[start+l];x[l]=p.x;y[l]=p.y; }
-        int j=0;
-        if(charge) for(;j<=m-4;j+=4) {
-            #pragma GCC unroll 4
-            for(int k=0;k<4;k++) {
-                V dx=x-s[j+k].x,dy=y-s[j+k].y;
-                part[k]+=charge[j+k]/(1.f+dx*dx+dy*dy);
-            }
-        }
-        for(;j<m;j++) {
+        for(int j=0;j<m;j++) {
             V dx=x-s[j].x,dy=y-s[j].y;
-            part[0]+=(charge?charge[j]:1.f)/(1.f+dx*dx+dy*dy);
+            total+=(weight?weight[j]:1.f)*cauchy(1.f+(dx*dx+dy*dy)*flat).k;
         }
-        V a=part[0]+part[1]+part[2]+part[3];
-        for(int l=0;l<count;l++) if(std::isfinite(out[start+l])) out[start+l]+=a[l];
+        for(int l=0;l<count;l++) if(std::isfinite(out[start+l])) out[start+l]+=total[l];
     }
 }
 
@@ -378,12 +301,10 @@ __attribute__((noinline)) static float field_at(const Cells& cells,XY v,const XY
             V a=_mm512_maskz_loadu_ps(prefix(2*(hi-p)),points+p);
             V b=p+8<hi?_mm512_maskz_loadu_ps(prefix(2*(hi-p-8)),points+p+8):V{};
             V dx=vx-_mm512_permutex2var_ps(a,even,b),dy=vy-_mm512_permutex2var_ps(a,odd,b);
-            V d=dx*dx+dy*dy;
-            Mask keep=_mm512_mask_cmp_ps_mask(valid,d,val(cells.rc2),_CMP_LT_OQ);
+            V t=1.f+(dx*dx+dy*dy)*flat,w=1.f-t*cells.near;
+            Mask keep=_mm512_mask_cmp_ps_mask(valid,w,V{},_CMP_GT_OQ);
             if(!keep) continue;
-            V u=val(cells.down)*d;
-            exp16_inplace(u);
-            u=_mm512_maskz_div_ps(keep,u,val(1)+d);
+            V u=_mm512_maskz_sub_ps(keep,cauchy(t).k,cells.edge1*taylor1(w));
             if(q) u*=load(q+p,valid);
             for(int l=0;l<16;l++)s+=u[l];
         }
@@ -396,15 +317,15 @@ __attribute__((noinline)) static float field_at(const Cells& cells,XY v,const XY
 #endif
 
 static void near(const Call& a) {
-    int n=a.n(0);bool alone=a.n(4)!=0;
+    int n=a.n(0);bool alone=a.n(3)!=0;
     auto xy=a[0].xy(n);auto row=a[2].read<int>(n);
-    Cells cells(a[1],a[3],a.n(1),a.f(2),a.f(3));
+    Cells cells(a[1],a[3],a.n(1),a.f(2));
     Image out(a,4,n);
     int count=cells.size(); require(count>=0 && count<=n);
     auto x=scratch<float>(count,2);auto y=x.get()+count;
-    auto call=out.q?pairs<true>:pairs<false>;
+    auto call=out.u?pairs<true>:pairs<false>;
 #if MERIDIAN_PACKET
-    if(__builtin_cpu_supports("x86-64-v4")) call=out.q?wide::pairs<true>:wide::pairs<false>;
+    if(__builtin_cpu_supports("x86-64-v4")) call=out.u?wide::pairs<true>:wide::pairs<false>;
 #endif
     #pragma omp parallel num_threads(a.threads)
     {
@@ -420,13 +341,13 @@ static void near(const Call& a) {
 static void potential(const Call& a) {
     int n=a.n(0),m=a.n(1);
     auto y=a[0].xy(n);
-    Cells cells(a[3],a[4],a.n(3),a.f(4),a.f(5));
+    Cells cells(a[3],a[4],a.n(3),a.f(4));
     int nf=cells.size();
     auto source=a[1].present()?a[1].xy(a[1].rows()):nullptr;
-    auto charge=a[2].opt<float>(nf);
+    auto weight=a[2].opt<float>(nf);
     auto phi=a[5].present()?a[5].mat<float>(m,m):nullptr;
     auto out=a[6].write<float>(n);
-    bool near=a.n(6) && nf;
+    bool near=a.n(5) && nf;
     require(!near || (source && a[1].rows()>=nf));
     field::Origin box(a[4],0,0,max(4,m),max(4,m));
 #if MERIDIAN_PACKET
@@ -443,7 +364,7 @@ static void potential(const Call& a) {
         if(near) {
 #if MERIDIAN_PACKET
             if(packet) {
-                out[i]=p+cells.self*wide::field_at(cells,v,source,charge);
+                out[i]=p+wide::field_at(cells,v,source,weight);
                 continue;
             }
 #endif
@@ -452,13 +373,13 @@ static void potential(const Call& a) {
                 float u=0;
                 #pragma omp simd reduction(+:u)
                 for(int j=lo;j<hi;j++) {
-                    float r=sq(v.x-source[j].x)+sq(v.y-source[j].y);
-                    float e=r<cells.rc2?exp16(cells.down*r)/(1.f+r):0.f;
-                    u+=charge?charge[j]*e:e;
+                    float t=1.f+(sq(v.x-source[j].x)+sq(v.y-source[j].y))*flat,w=1.f-t*cells.near;
+                    float e=w>0.f?cauchy(t).k-cells.edge1*taylor1(w):0.f;
+                    u+=weight?weight[j]*e:e;
                 }
                 s+=u;
             });
-            p+=cells.self*s;
+            p+=s;
         }
         out[i]=p;
     }
@@ -466,12 +387,12 @@ static void potential(const Call& a) {
 
 static void fringe(const Call& a) {
     int n=a.n(0),m=a.n(1);
-    auto q=a[0].xy(n),s=a[1].xy(m);auto charge=a[2].opt<float>(m);
+    auto q=a[0].xy(n),s=a[1].xy(m);auto weight=a[2].opt<float>(m);
     auto out=a[3].write<float>(n);
 #if MERIDIAN_PACKET
     if(__builtin_cpu_supports("x86-64-v4")) {
         #pragma omp parallel for num_threads(a.threads) schedule(static)
-        for(I i=0;i<n;i+=16) wide::edge(q,s,charge,m,out,int(i),int(min(i+16,I(n))));
+        for(I i=0;i<n;i+=16) wide::edge(q,s,weight,m,out,int(i),int(min(i+16,I(n))));
         return;
     }
 #endif
@@ -480,7 +401,7 @@ static void fringe(const Call& a) {
         if(!std::isfinite(out[i])) continue;
         XY v=q[i];float u=0;
         #pragma omp simd reduction(+:u)
-        for(int j=0;j<m;j++) u+=(charge?charge[j]:1.f)/(1.f+sq(v.x-s[j].x)+sq(v.y-s[j].y));
+        for(int j=0;j<m;j++) u+=(weight?weight[j]:1.f)*cauchy(1.f+(sq(v.x-s[j].x)+sq(v.y-s[j].y))*flat).k;
         out[i]+=u;
     }
 }
@@ -496,9 +417,8 @@ template<bool outside> static void beyond(const Call& a) {
 #if MERIDIAN_PACKET
     if(__builtin_cpu_supports("x86-64-v4")) {
         constexpr int width=outside?8:16;
-        auto sum=out.q?wide::across<outside,true>:wide::across<outside,false>;
         #pragma omp parallel for num_threads(a.threads) schedule(static)
-        for(I i=0;i<rows;i+=width) sum(out,y,far,is_far,cols,int(i),int(min(i+width,I(rows))));
+        for(I i=0;i<rows;i+=width) wide::across<outside>(out,y,far,is_far,cols,int(i),int(min(i+width,I(rows))));
         return;
     }
 #endif
@@ -506,44 +426,51 @@ template<bool outside> static void beyond(const Call& a) {
     #pragma omp parallel for num_threads(a.threads) schedule(static)
     for(int t=0;t<rows;t++) {
         int i=outside?far[t]:t;auto v=y[i];
-        Sum fx=0,fy=0,p=0,h=0,gx=0,gy=0,pc=0;
-        #pragma omp simd reduction(+:fx,fy,p,h,gx,gy,pc)
+        Sum fx=0,fy=0,p=0,h=0;
+        #pragma omp simd reduction(+:fx,fy,p,h)
         for(int l=0;l<cols;l++) {
             int j=outside?l:far[l];
-            float x=v.x-y[j].x,z=v.y-y[j].y;
-            float u=(outside?is_far[j]!=0:i==j)?0.f:1.f/(1.f+x*x+z*z);
-            p+=u;h+=u*u;fx+=u*u*x;fy+=u*u*z;
-            if(out.q) { pc+=out.q[j]*u;gx+=out.q[j]*u*u*x;gy+=out.q[j]*u*u*z; }
+            float x=v.x-y[j].x,z=v.y-y[j].y,u=out.u?out.u[j]:1.f;
+            auto s=cauchy(1.f+(x*x+z*z)*flat);
+            float k=(outside?is_far[j]!=0:i==j)?0.f:s.k,g=k*s.q;
+            p+=u*k;h+=g;fx+=u*g*x;fy+=u*g*z;
         }
-        out.p[i]+=float(p);out.g[i].x-=float(2*fx);out.g[i].y-=float(2*fy);
-        if(out.held) out.held[i]+=float(h);
-        if(out.q) { out.pc[i]+=float(pc);out.gc[i].x-=float(2*gx);out.gc[i].y-=float(2*gy); }
+        out.add(i,float(fx),float(fy),float(p),float(h),false);
     }
 }
 
+// The field is complete but for the row itself. The potential of a lone
+// row can be less than what a Fourier plane rounds: it is never less than
+// what all others on the mesh give from the far corner of its window.
 static void finish(const Call& a) {
-    int n=a.n(0);float own=a.f(1);
+    int n=a.n(0);float own=a.f(1);double least=a.d(2);
     auto far=a[0].read<Byte>(n);Image out(a,1,n);
-    auto total=a[9].write<double>(1);
-    float scale=out.q?float(a[7].read<double>(1)[0]/max(a[8].read<double>(1)[0],1.e-300)/n):0.f;
+    auto load=a[5].write<float>(n);auto total=a[6].write<double>(1);
     constexpr int blocks=64;
-    double partial[blocks]{};
-    #pragma omp parallel for num_threads(a.threads) schedule(static)
-    for(int p=0;p<blocks;p++) {
-        double s=0;int end=cut(n,p+1,blocks);
-        for(int i=cut(n,p,blocks);i<end;i++) {
-            float self=far[i]?0.f:own;
-            out.p[i]-=self;s+=out.p[i];
+    auto summed=[&](auto&& block) {
+        double partial[blocks]{};
+        #pragma omp parallel for num_threads(a.threads) schedule(static)
+        for(int p=0;p<blocks;p++) partial[p]=block(cut(n,p,blocks),cut(n,p+1,blocks));
+        return std::accumulate(partial,partial+blocks,0.);
+    };
+    double inside=summed([&](int lo,int hi) { double s=0;for(int i=lo;i<hi;i++) if(!far[i]) s+=out.u?out.u[i]:1.f;return s; });
+    double sum=summed([&](int lo,int hi) {
+        double s=0;
+        for(int i=lo;i<hi;i++) {
+            float u=out.u?out.u[i]:1.f;
+            if(!far[i]) out.p[i]=max(out.p[i]-u*own,float(least*(inside-u)));
             if(out.held) out.held[i]=max(out.held[i],0.f);
-            if(out.q) {
-                out.pc[i]-=out.q[i]*self;
-                out.g[i].x=scale*(out.q[i]*out.g[i].x+out.gc[i].x);
-                out.g[i].y=scale*(out.q[i]*out.g[i].y+out.gc[i].y);
-            }
+            load[i]=u*out.p[i];s+=load[i];
         }
-        partial[p]=s;
+        return s;
+    });
+    total[0]=max(sum,1.e-30);
+    float scale=float(2./total[0]);
+    #pragma omp parallel for num_threads(a.threads) schedule(static)
+    for(int i=0;i<n;i++) {
+        float f=scale*(out.u?out.u[i]:1.f);
+        out.g[i].x*=f;out.g[i].y*=f;
     }
-    total[0]+=std::accumulate(partial,partial+blocks,0.);
 }
 
 static bool execute(Name name,const Call& a) {

@@ -158,9 +158,10 @@ def project_atlas(model, x, *, n_newton=10, compute_ift=False, diagnostics=True,
                   chunk_size=262144):
     """The same frozen-neighbor placement for the training stream and new rows."""
     from scipy import sparse
-    from ._pbx import is_pbx_source, load_pbx
+    from ._pbx import check_pbx_latent_compatibility, is_pbx_source, load_pbx_with_provenance
     if is_pbx_source(x):
-        x = load_pbx(x)
+        x, _pbx_prov = load_pbx_with_provenance(x)
+        check_pbx_latent_compatibility(model, _pbx_prov["latent_fingerprint"], op="project_atlas")
     dev = get_device(model.device_str)
     state = model._get_dev_state(dev)
     d = state["X_ref"].shape[1]
@@ -214,9 +215,11 @@ def fit_meridian_megascale(model, X_np, atlas_size: int = 200_000,
         raise ValueError("atlas_size must be in >= 4")
     if (n_polish_epochs is not None and n_polish_epochs < 0) or chunk_size < 1:
         raise ValueError("Expected nonnegative n_polish_epochs and positive chunk_size")
-    from ._pbx import is_pbx_source, load_pbx
+    from ._pbx import is_pbx_source, load_pbx_with_provenance
+    model._pbx_latent_fingerprint_ = None
     if is_pbx_source(X_np):
-        X_np = load_pbx(X_np)
+        X_np, _pbx_prov = load_pbx_with_provenance(X_np)
+        model._pbx_latent_fingerprint_ = _pbx_prov["latent_fingerprint"]
     dev = get_device(model.device_str)
     times = [time.perf_counter()]
     metric = getattr(model, "metric", "euclidean")

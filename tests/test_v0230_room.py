@@ -3,8 +3,7 @@ import numpy as np
 import pytest
 torch = pytest.importorskip("torch")
 
-from meridian import MERIDIAN, _ranks
-from meridian._map_tree import MapTree
+from meridian import MERIDIAN
 
 DEVICES = ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU"))]
 
@@ -30,44 +29,6 @@ def test_no_pile_where_counts_hold_nothing_but_depth(seed, device):
     """Without the hold a pixel of a picture of 1,000 x 1,000 takes 25 to 40 of these 3,000 cells."""
     Y = np.asarray(MERIDIAN(device=device, seed=seed).fit_transform(_depth_only()))
     assert _largest_pile(Y) <= 15
-
-
-@pytest.mark.parametrize("device", DEVICES)
-def test_the_push_grows_by_what_the_place_lacks(device):
-    """The part of the force that comes from the room, written out from its definition. A place that has more room than it had feels nothing."""
-    r = np.random.default_rng(0)
-    n, k, known = 400, 15, 60
-    X, lack = torch.as_tensor(r.standard_normal((n, 6))), torch.as_tensor(0.3 * r.standard_normal(n).astype(np.float32))
-    near = torch.cdist(X, X).fill_diagonal_(float("inf")).argsort(1)[:, :known]
-    Y = (X[:, :2] + 0.3 * X[:, 2:4]).float()
-    term = _ranks._Recall(near[:, _ranks.kept_ranks(k, known)[0]].to(device), 0, k, known)
-    P = Y.to(device).contiguous()
-    term.search(P)
-    with_, without = torch.zeros((n, 2), device=device), torch.zeros((n, 2), device=device)
-    term.forces(P, without)
-    term.forces(P, with_, lack.to(device))
-    y, a, b = Y.double().requires_grad_(), *_ranks.edge(k)
-    around = MapTree(Y).nearest(None, b).long()
-    room = (y[:, None] - y[around[:, a:b]]).square().sum(2).log().mean(1)                 # the logarithm of the squared radius of the disc of k rows
-    mean = (lack + lack[around[:, :k]].sum(1)) / (1 + k)
-    assert 50 < int((mean < 0).sum()) < n - 50
-    (mean.clamp_min(0).double() * room).sum().backward()                                  # the outward push
-    got = -2.0 * (with_ - without).double().cpu()
-    assert float((got - y.grad).norm() / y.grad.norm()) < 1e-3
-
-
-@pytest.mark.parametrize("device", DEVICES)
-def test_the_room_of_a_place_is_a_mean_over_the_largest_disc(device):
-    r = np.random.default_rng(1)
-    n, k, known = 500, 15, 60
-    X = torch.as_tensor(r.standard_normal((n, 2)).astype(np.float32))
-    near = torch.cdist(X, X).fill_diagonal_(float("inf")).argsort(1)[:, :known]
-    term = _ranks._Recall(near[:, _ranks.kept_ranks(k, known)[0]].to(device), 0, k, known)
-    term.search(X.to(device).contiguous())
-    assert torch.allclose(term.mean_around(torch.full((n,), 3.0, device=device)), torch.tensor(3.0, device=device))
-    x = X[:, 0].to(device)                                                                 # a slope: its mean over a disc is its value in the middle, but at the rim
-    inner = X.norm(dim=1).to(device) < 0.7
-    assert float((term.mean_around(x) - x)[inner].abs().mean()) < 0.1
 
 
 @pytest.mark.parametrize("device", DEVICES)

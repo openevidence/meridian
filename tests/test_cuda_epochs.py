@@ -33,32 +33,37 @@ def gpu(device):
 
 
 @pytest.mark.parametrize("grid", [None, 96])
-def test_initial_patch_fit_is_not_replayed(device, monkeypatch, grid):
+def test_the_curves_of_the_order_force_are_measured_whenever_it_is(device, monkeypatch, grid):
     from meridian._native import epochs
     from meridian._targets_cuda import PatchTargets
 
     # Counting Python calls misses replays. Add one device operation to
-    # each pass: every refresh produces one, plus a single initial fit.
-    solve, apply = epochs.solve, PatchTargets._pass
+    # each measurement: every refresh produces one, and every jump that
+    # is priced another.
+    solve, measure = epochs.solve, PatchTargets.measure
     counts = []
 
-    def check(y, graph, links, push, scales, order, *args):
+    def check(y, graph, links, push, scales, order, moves, *args):
         assert order is not None
         schedule = args[-3]
-        refresh = sum(item[3] for item in schedule)
-        calls = {id(t): y.new_zeros(1, dtype=xp.int32) for t in order.targets.levels}
-        expected = [refresh + int(not t["fresh"]) for t in order.targets.levels]
+        expected = sum(item[3] for item in schedule)
+        calls, priced = y.new_zeros(1, dtype=xp.int32), []
 
-        def counted(self, level, *a, **kw):
-            calls[id(level)].add_(1)
-            return apply(self, level, *a, **kw)
+        def counted(self, *a):
+            calls.add_(1)
+            return measure(self, *a)
+
+        def moved(*a, **kw):
+            before = int(calls)
+            done = moves(*a, **kw)
+            priced.append(int(calls) - before)
+            return done
 
         with monkeypatch.context() as local:
-            local.setattr(PatchTargets, "_pass", counted)
-            solve(y, graph, links, push, scales, order, *args)
-        actual = [int(n) for n in calls.values()]
-        assert refresh > 1 and actual == expected
-        counts.extend(actual)
+            local.setattr(PatchTargets, "measure", counted)
+            solve(y, graph, links, push, scales, order, moved, *args)
+        assert expected > 1 and int(calls) == expected + sum(priced)
+        counts.append(int(calls))
 
     monkeypatch.setattr(epochs, "solve", check)
     x = np.random.default_rng(11).standard_normal((791, 13), dtype="f")
@@ -66,7 +71,42 @@ def test_initial_patch_fit_is_not_replayed(device, monkeypatch, grid):
     assert counts and m._every_row and np.isfinite(m.embedding_).all()
 
 
-def test_charged_direct_force_and_moving_pieces(gpu):
+def test_replayed_steps_of_the_last_phase_do_what_called_ones_do(gpu, monkeypatch):
+    """Steps of one kind are recorded once. What changes from one to the next is read on the device."""
+    from meridian._native.graph import Steps
+    from meridian._order import descend
+    from meridian._ranks import kept_ranks
+
+    r = np.random.default_rng(3)
+    x = r.standard_normal((3000, 12)).astype("f")
+    x[:1500, 0] += 9.0
+    start = (x[:, :2] + 0.5 * r.standard_normal((3000, 2))).astype("f")
+    near = ((x[:, None] - x[None]) ** 2).sum(2).argsort(1)[:, 1:61][:, kept_ranks(15, 60)[0]].astype("i")
+    put = lambda a: gpu.from_numpy(np.ascontiguousarray(a)).to("cuda")
+    steps = lambda: descend(put(start), put(x), put(near), 15, 60, 84).cpu().numpy()          # 24 of them
+    replayed, kinds = steps(), []
+
+    def call(self, key, step):
+        kinds.append(key)
+        step()
+    monkeypatch.setattr(Steps, "run", call)
+    called = steps()
+    assert [kinds.count(key) for key in ((True, False), (False, False), (False, True))] == [4, 13, 6]        # after every search, and at least every six steps, one looks beyond the rows around
+    assert np.linalg.norm(replayed - start) > 0.1 * np.linalg.norm(start)
+    assert np.linalg.norm(replayed - called) < 1e-2 * np.linalg.norm(called)                  # sums on the device are rounded in another order each time
+
+
+class Given:
+    """Weights of the rows that no epoch changes."""
+
+    def __init__(self, weight):
+        self.weight = weight
+
+    def update(self, load, count, total):
+        pass
+
+
+def test_weighted_direct_force_and_moving_pieces(gpu):
     from meridian._native.direct import Direct
 
     def upload(x):
@@ -77,27 +117,28 @@ def test_charged_direct_force_and_moving_pieces(gpu):
         got = x.cpu().numpy().astype("d")
         assert np.linalg.norm(got - want) <= 1e-5 * np.linalg.norm(want)
 
-    def cauchy(delta):
-        return 1.0 / (1.0 + np.einsum("ijk,ijk->ij", delta, delta))
+    def open_part(delta):
+        return 1.0 + np.einsum("ijk,ijk->ij", delta, delta) / 1.5
 
     rng = np.random.default_rng(53)
     n = 109
     x = rng.normal(size=(n, 2)).astype("f")
     x[::7] = x[0]
     x[1] *= 3000
-    c = (rng.lognormal(size=n) / n).astype("f")
-    y, charge = upload(x), upload(c)
-    field = Direct(n, y.device, lambda _: charge.clone())
-    v = x.astype("d")
+    w = rng.lognormal(size=n).astype("f")
+    y = upload(x)
+    field = Direct(n, y.device, Given(upload(w)))
+    v, u = x.astype("d"), w.astype("d")
     delta = v[:, None] - v[None]
-    q = cauchy(delta)
+    s = open_part(delta)
+    q = s ** -1.5
     np.fill_diagonal(q, 0.0)
-    grad, total = field(y, count=True, renew=True)
-    weight = c.astype("d")[:, None] + c.astype("d")[None]
-    compare(field.pot, q.sum(1))
-    compare(field.held, (q * q).sum(1))
-    compare(total, q.sum())
-    compare(grad, (-2 / n) * np.einsum("ij,ijk->ik", q * q * weight, delta))
+    grad, total = field(y, count=True)
+    load = u * (q @ u)
+    compare(field.load, load)
+    compare(field.held, (q / s).sum(1))
+    compare(total, load.sum())
+    compare(grad, -4 / load.sum() * u[:, None] * np.einsum("ij,ijk->ik", q / s * u, delta))
 
     piece = rng.integers(-1, 5, n, dtype="i")
     row = np.argsort(piece, kind="stable")[np.sort(piece) >= 0].astype("i8")
@@ -108,15 +149,15 @@ def test_charged_direct_force_and_moving_pieces(gpu):
     steps[0] = 0
     original = rng.normal(0, 0.001, (len(steps), len(row))).astype("f")
     out = upload(original)
-    field.prepare(y, normalised=True)
+    field.prepare(y, balanced=True)
     field.add_cost(*map(upload, (x[row], row, steps, owner, lo, hi)), 1.0, 1.0, out)
     field.release()
     expected = original.astype("d")
     others = piece[None] != owner[:, None]
     for j, step in enumerate(steps):
         shifted = (x[row] + step[owner]).astype("d")
-        change = cauchy(shifted[:, None] - v[None]) - q[row]
-        expected[j] += (0.5 * weight[row] * others * change).sum(1)
+        change = open_part(shifted[:, None] - v[None]) ** -1.5 - q[row]
+        expected[j] += n / load.sum() * u[row] * (others * change * u).sum(1)
     compare(out, expected)
     np.testing.assert_array_equal(out.cpu().numpy()[0], original[0])
 
@@ -215,30 +256,35 @@ def test_half_width_ownership_and_checkpoint(device, tmp_path):
     np.testing.assert_array_equal(m.embedding_, result)
 
 
-def test_direct_renew_false_init_matches_mesh(device, gpu):
-    """Direct(y, count=True, renew=False) must initialize z=[Z0, Z0] without collapsing charge by 1/Z0."""
+def test_direct_push_and_its_balance_match_the_mesh(device, gpu):
+    """Both sum the same push, and the weights that balance it come to the same."""
+    from meridian._bodies import hang_together, links_between
     from meridian._native.direct import Direct
-    from meridian._repulsion_cuda import CauchyRepulsion2D
+    from meridian._repulsion_cuda import CauchyRepulsion2D, PatchBalance
 
     rng = np.random.default_rng(17)
-    n = 512
-    x = rng.normal(size=(n, 2)).astype("f")
-    y = xp.as_tensor(x, device=device.place)
-    norm = lambda pot: xp.ones_like(pot) / n
-    direct = Direct(n, device.place, norm)
-    mesh = CauchyRepulsion2D(n, device.place, grid_size=256, normaliser=norm)
-
-    g_d0, z_d0 = direct(y, count=True, renew=False)
-    g_m0, z_m0 = mesh(y, count=True, renew=False)
-    z_vec = direct.z.cpu().numpy()
-    assert np.isclose(z_vec[0], z_vec[1], rtol=1e-6), f"z[0] != z[1] after renew=False init: {z_vec}"
-    assert np.isclose(z_vec[0], float(z_d0.item()), rtol=1e-6)
-
-    y2 = y + 0.01 * xp.as_tensor(rng.normal(size=(n, 2)).astype("f"), device=device.place)
-    g_d1, z_d1 = direct(y2, count=True, renew=False)
-    g_m1, z_m1 = mesh(y2, count=True, renew=False)
-    assert np.isclose(float(direct.charge.mean().item()), float(mesh.charge.mean().item()), rtol=1e-2)
-    assert np.isclose(float(g_d1.norm().item()), float(g_m1.norm().item()), rtol=5e-2)
+    n, patches = 512, 12
+    put = lambda a, kind: xp.as_tensor(np.ascontiguousarray(a, kind), device=device.place)
+    member = np.argsort(rng.random((n, patches)), axis=1)[:, :4]
+    share = rng.random((n, 4)) ** 3
+    held = rng.random(n) + 0.2
+    between = rng.random((patches, patches)) ** 4
+    share /= share.sum(1, keepdims=True)
+    place, links = rng.normal(size=(patches, 5)), links_between(put(between + between.T + 5 * np.eye(patches), "d"), n)
+    mass = np.bincount(member.ravel(), share.ravel(), patches)
+    parts = put(member, "i"), put(share, "f"), links, put(held / held.mean(), "f"), hang_together(links, put(mass, "f")), put(np.linalg.norm(place[:, None] - place, axis=2), "f")
+    y = put(rng.normal(size=(n, 2)) * [3, 9], "f")
+    direct = Direct(n, device.place, PatchBalance(*parts))
+    mesh = CauchyRepulsion2D(n, device.place, 256, PatchBalance(*parts))
+    for _ in range(12):
+        (a, z), (b, total) = direct(y, count=True), mesh(y, count=True)
+        a, b = a.cpu().numpy(), b.cpu().numpy()
+        assert np.linalg.norm(a - b) < 2e-3 * np.linalg.norm(a)
+        assert np.isclose(float(z.item()), float(total.item()), rtol=1e-4)
+    np.testing.assert_allclose(direct.held.cpu().numpy(), mesh.held.cpu().numpy(), atol=3e-3)                 # what a mesh cannot resolve matters to rows that hold next to nothing
+    np.testing.assert_allclose(direct.balance.log_a.cpu().numpy(), mesh.balance.log_a.cpu().numpy(), atol=1e-3)
+    np.testing.assert_allclose(direct.balance.weight.cpu().numpy(), mesh.balance.weight.cpu().numpy(), rtol=1e-2)
+    assert np.std(np.log(mesh.balance.weight.cpu().numpy())) > 0.02
 
 
 def test_reference_pending_event_and_post_del_trim(device):

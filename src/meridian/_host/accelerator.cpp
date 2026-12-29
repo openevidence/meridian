@@ -14,6 +14,7 @@
 #include "edges.hpp"
 #include "anneal.hpp"
 #include "ranks.hpp"
+#include "descent.hpp"
 #include "targets.hpp"
 #include "graph.hpp"
 #include "search.hpp"
@@ -39,6 +40,7 @@ static bool execute(Name name, const Call& args) {
     if (graph::execute(name, args)) return true;
     if (targets::execute(name, args)) return true;
     if (ranks::execute(name, args)) return true;
+    if (descent::execute(name, args)) return true;
     if (anneal::execute(name, args)) return true;
     if (edges::execute(name, args)) return true;
     if (moves::execute(name, args)) return true;

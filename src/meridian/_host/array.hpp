@@ -33,9 +33,11 @@ using Byte = std::uint8_t;
 struct XY { float x, y; };
 
 // Layout mismatch means the portable kernel is required. Memory or
-// arithmetic errors are propagated, not retried under another algorithm.
+// arithmetic errors are propagated, not retried under another algorithm,
+// and so is a call without all of its arrays or numbers: it is wrong.
 struct Layout {};
 inline void require(bool ok) { if (!ok) throw Layout{}; }
+inline void given(bool ok) { if (!ok) throw std::invalid_argument("a CPU kernel was called without all of its arrays or numbers"); }
 inline int num(I i) { require(i >= 0 && i <= INT32_MAX); return int(i); }
 inline I product(I a, I b) {
     require(a >= 0 && b >= 0 && (b == 0 || a <= INT64_MAX / b));
@@ -120,8 +122,8 @@ struct Call {
             values.push_back(x);
         }
     }
-    const Buffer& operator[](int i) const { require(i>=0 && i<size); return data[i]; }
-    double d(unsigned i) const { require(i<values.size()); return values[i]; }
+    const Buffer& operator[](int i) const { given(i>=0 && i<size); return data[i]; }
+    double d(unsigned i) const { given(i<values.size()); return values[i]; }
     float f(unsigned i) const { return float(d(i)); }
     int n(unsigned i) const {
         double x=d(i);

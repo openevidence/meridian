@@ -7,6 +7,7 @@ from . import _arrays as xp
 
 from ._edge_storage import _VIEWS
 from ._graph_cuda import _FIRST_LISTS, _squared_distances
+from ._kernel import flat
 from ._opt_cuda import _launch_ex
 
 _STEP = 4.0
@@ -14,7 +15,7 @@ _W_SCALE = 1.0 / 6.0
 _ENOUGH = 4.0
 _TEAM = 4
 
-_SRC = _VIEWS + r"""
+_SRC = flat(_VIEWS + r"""
 extern "C" __global__ void team_mates(const float* __restrict__ X, const int* __restrict__ list, const int* __restrict__ start, const int* __restrict__ near,
     const int* __restrict__ member, const int* __restrict__ member_ticket, const int* __restrict__ ticket, const int* __restrict__ patch, const float* __restrict__ stretch2, int* __restrict__ to,
     const int N, const int D, const int n_near, const int first, const float enough, const int n_team, const int s, const int offset, const int m, const int n_patch) {
@@ -79,7 +80,7 @@ extern "C" __global__ void attract_far(const float2* __restrict__ Y, const void*
         float a = (0.5f / s) * weight[l];
         if (a == 0.f) continue;
         float2 q = Y[d.forward(i * m + r)];
-        float dx = y.x - q.x, dy = y.y - q.y, c = a / (width2[l] + dx * dx + dy * dy);
+        float dx = y.x - q.x, dy = y.y - q.y, c = a / (width2[l] + (dx * dx + dy * dy) * FLAT);
         fx += c * dx; fy += c * dy; sum += a;
     }
     long long base = ptr[begin], end = ptr[row + 1] - base;
@@ -89,7 +90,7 @@ extern "C" __global__ void attract_far(const float2* __restrict__ Y, const void*
         float a = (0.5f / s) * weight[l];
         if (a == 0.f) continue;
         float2 q = Y[d.source(r)];
-        float dx = y.x - q.x, dy = y.y - q.y, c = a / (width2[l] + dx * dx + dy * dy);
+        float dx = y.x - q.x, dy = y.y - q.y, c = a / (width2[l] + (dx * dx + dy * dy) * FLAT);
         fx += c * dx; fy += c * dy; sum += a;
     }
     #pragma unroll
@@ -103,7 +104,7 @@ extern "C" __global__ void attract_far(const float2* __restrict__ Y, const void*
         if (mass) mass[row] = sum;
     }
 }
-""".replace("LINK_LANES", str(_TEAM))
+""".replace("LINK_LANES", str(_TEAM)))
 
 
 def level_sizes(N: int, k: int) -> tuple[int, int]:

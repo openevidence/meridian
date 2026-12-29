@@ -13,22 +13,20 @@ from .graph import Steps
 
 
 _CONTROL = r"""
-// clock = [epoch, order age, coarse age, patch scale, error,
+// clock = [epoch, order age, coarse age, error,
 //          count, rho, mu, order weight]. Table columns are path,
-// row share, patch share, matching weights, passed weights, widths.
+// a row's own part in the order, matching weights, passed weights, widths.
 extern "C" __global__ void begin(const double* table, const double* clock,
                                 float* slots, int* span, int levels) {
     int j = threadIdx.x;
     if (j == 0) {
-        const double* row = table + (long long)clock[0] * (3 + 3 * levels);
+        const double* row = table + (long long)clock[0] * (2 + 3 * levels);
         slots[0] = (float)row[1];
-        slots[1] = (float)row[2];
-        slots[2] = (float)clock[3];
         int first = levels, last = 0;
         for (int i = 0; i < 3 * levels; ++i) {
-            float v = row[3 + i];
-            slots[3 + i] = i < 2 * levels ? v : v * v;
-            if (i < levels && row[3 + i] != 0.) {
+            float v = row[2 + i];
+            slots[1 + i] = i < 2 * levels ? v : v * v;
+            if (i < levels && row[2 + i] != 0.) {
                 first = min(first, i);
                 last = i + 1;
             }
@@ -44,10 +42,10 @@ extern "C" __global__ void feedback(const double* table, double* clock,
         const double* sums, float* step, int n, int levels, int linked,
         int update_order, int update_scales) {
     if (threadIdx.x) return;
-    const double path = table[(long long)clock[0] * (3 + 3 * levels)];
+    const double path = table[(long long)clock[0] * (2 + 3 * levels)];
     clock[0] += 1.;
     if (!isfinite(sums[0] + sums[2] + sums[3])) {
-        clock[4] = 1.;
+        clock[3] = 1.;
         return;
     }
     const double count = fmax(sums[1], 1.e-12);
@@ -65,11 +63,10 @@ extern "C" __global__ void feedback(const double* table, double* clock,
     const double grown = exp(fmin(fmax(lag, -0.5), 0.5));
     clock[1] = aged / grown;
     clock[2] = slowed / grown;
-    clock[3] = (update_order ? 1. : clock[3]) * sqrt(grown);
-    clock[5] = count;
-    clock[6] = rho;
-    clock[7] = mu;
-    clock[8] = w_order;
+    clock[4] = count;
+    clock[5] = rho;
+    clock[6] = mu;
+    clock[7] = w_order;
     step[0] = (float)rho;
     step[1] = (float)mu;
     step[2] = (float)(w_order * aged);
@@ -121,19 +118,18 @@ class Clock:
         self.levels = d = links.levels
         rows = []
         for path, target, renew, refresh, move, matching in schedule:
-            own = order.own(target) if order is not None else 0.0
             scales = links.passed(target)
-            rows.append([path, own, 1.0 - own, *matching,
-                         *(w for w, _ in scales), *(s for _, s in scales)])
+            rows.append([path, order.own(target) if order is not None else 1.0, *matching, *(w for w, _ in scales), *(s for _, s in scales)])
         self.plan = y.new_tensor(rows, dtype=xp.float64)
-        self.values = y.new_tensor([0., float(order is not None), float(d > 0), 1.,
+        self.values = y.new_tensor([0., float(order is not None), float(d > 0),
                                     0., 0., 0., 0., 0.], dtype=xp.float64)
         self.span = y.new_empty(2, dtype=xp.int32)
         self.step = y.new_zeros(7)
-        self.slots = y.new_empty(3 + 3*d)
-        self.weights = self.slots[3:3+d]
-        self.coarse = self.slots[3+d:3+2*d]
-        self.widths = self.slots[3+2*d:]
+        self.slots = y.new_empty(1 + 3*d)
+        self.own = self.slots[:1]
+        self.weights = self.slots[1:1+d]
+        self.coarse = self.slots[1+d:1+2*d]
+        self.widths = self.slots[1+2*d:]
         self.unit = y.new_ones(d)
 
     def begin(self):
@@ -144,12 +140,12 @@ class Clock:
         self.dev.launch(_CONTROL, "feedback", (*args, int(linked), int(refresh), int(renew)), 1, 1)
 
     def read(self, epoch):
-        done, _, _, root, failed, count, rho, mu, w_order = self.values.tolist()
+        done, _, _, failed, count, rho, mu, w_order = self.values.tolist()
         if failed:
             raise FloatingPointError("The map contains non-finite coordinates")
         if done != epoch + 1:
             raise RuntimeError("Incomplete CUDA step sequence")
-        return root, count, rho, mu, w_order
+        return count, rho, mu, w_order
 
 
 class Mesh:
@@ -158,13 +154,12 @@ class Mesh:
     The box and the list of active scales depend on the latest map. Run
     that planning first. No plan relies on last iteration's coordinates.
     On a fixed shape both Green functions, both fields, the local pairs
-    and charge renewal are part of the step. A fringe needs a variable
+    and the balance are part of the step. A fringe needs a variable
     list of row IDs and is executed on the same stream without capture.
     """
 
     def __init__(self, push):
         self.push = push
-        self.z = push.pot.new_tensor([push.Z_charge, push.Z_last], dtype=xp.float64)
         self.owner = None
 
     def plan(self, y, steps):
@@ -180,20 +175,11 @@ class Mesh:
                 p.outer.refresh(updates[1])
         return p.G, p.near, p.nc, p.outer is not None
 
-    def __call__(self, y, renew):
-        from .direct import rescale, remember
+    def __call__(self, y):
         p = self.push
-        rescale(p.charge, self.z)
-        total = p.field(y, self.outside, True, True, updates=())
-        remember(p, self.z, total, renew)
+        total = p.field(y, self.outside, True, p.balance.weight, updates=())
+        p.balance.update(p.load, p.held, total)
         return p.grad, total
-
-    def before_trials(self):
-        self.push.Z_charge, self.push.Z_last = self.z.tolist()
-
-    def after_trials(self):
-        p = self.push
-        self.z.copy_(self.z.new_tensor([p.Z_charge, p.Z_last]))
 
 
 def solve(y, graph, links, push, scales, order, moves, vel, gain, near, near_mass,
@@ -212,10 +198,10 @@ def solve(y, graph, links, push, scales, order, moves, vel, gain, near, near_mas
         if passed is not None:
             links.device_pull(y, clock.coarse, clock.widths, slow, None, passed, links.levels)
             push.broad(y, slow, clock.coarse, clock.widths, passed)
-        rep, total = push(y, count=True, renew=renew) if mesh is None else mesh(y, renew)
+        rep, total = push(y, count=True) if mesh is None else mesh(y)
         graph.attract(y, near)
         if refresh:
-            order(y, ordered, target, slots=clock.slots)
+            order(y, ordered, clock.own)
         if far is not None:
             links.device_pull(y, clock.weights, clock.unit, far, far_mass, 0, 0, span=clock.span)
         sums = _balance(y, rep, near, far, ordered, total, push.held)
@@ -234,124 +220,15 @@ def solve(y, graph, links, push, scales, order, moves, vel, gain, near, near_mas
                 else:
                     scales(y, target, slow)
             shape = None if mesh is None else mesh.plan(y, epochs)
-            # The first global-order force fits each target once before
-            # applying it. Never record that one-off fit as a steady step.
-            initial = refresh and any(not level["fresh"] for level in order.targets.levels)
-            if initial or (mesh is not None and push.max_far):
+            if mesh is not None and push.max_far:
                 advance()
             else:
                 epochs.run((renew, refresh, passed, shape), advance)
             if move:
-                root, count, rho, mu, w_order = clock.read(i)
-                if order is not None:
-                    order.targets.root = root
-                if mesh is not None:
-                    mesh.before_trials()
+                count, rho, mu, w_order = clock.read(i)
                 moves(y, vel, push, scales, count, rho, [mu / rho * w for w in weights], w_order)
-                if mesh is not None:
-                    mesh.after_trials()
-        root = clock.read(len(schedule) - 1)[0]
-        if order is not None:
-            order.targets.root = root
+        clock.read(len(schedule) - 1)
     finally:
         epochs.clear()
         if hasattr(push, "_coarse"):
             push._coarse = None
-
-
-class _SpatialRanks:
-    """Stream the same rank tables with the spatial graph in tree order.
-
-    Before every rebuild, restore the original ordering for stable
-    construction. Keeping the sorted positions in a fixed buffer lets
-    the graph keep its address even when every neighbour changes.
-    """
-
-    def __init__(self, term, y, lack):
-        self.source = term.near
-        self.near = xp.empty_like(term.near)
-        self.at = xp.empty_like(y)
-        self.lack = xp.empty_like(lack)
-        self.room = xp.empty_like(lack)
-        self.inverse = y.new_empty(len(y), dtype=xp.int32)
-        self.order = None
-
-    @classmethod
-    def reserve(cls, term, y, lack):
-        from .driver import DeviceFull
-        # Do not displace mapped tables. Reserve the measured high-water
-        # mark, including the last search, before borrowing the spare bytes.
-        if not xp.is_tensor(term.near) or not xp.is_tensor(term.around):
-            return None
-        extra = len(y) * (4 * term.near.shape[1] + 8 + 3 * 4)
-        dev = y.gpu
-        if extra + dev.peak > dev.capacity()[0] + dev.reserved():
-            return None
-        try:
-            return cls(term, y, lack)
-        except DeviceFull:
-            return None
-
-    def restore(self, term, y, lack):
-        from .._ranks import _run
-        if self.order is not None:
-            args = self.order, self.at, self.lack, y, lack
-            _run(term.code, b"original", args, (len(y),), len(y))
-            self.order = None
-
-    def refresh(self, term, y, lack, room):
-        from .._map_tree import MapTree
-        from .._ranks import _run
-        self.restore(term, y, lack)
-        tree = MapTree(y)
-        self.order = tree.order
-        self.at.copy_(tree.places)
-        tree.nearest(None, max(term.columns) + 1, term.columns, term.around, in_tree=True)
-        _run(term.code, b"invert", (self.order, self.inverse), (len(y),), len(y))
-        args = (self.order, self.inverse, self.source, room, lack, self.near, self.room, self.lack)
-        _run(term.code, b"local_ranks", args, (len(y), self.near.shape[1]), len(y) * 32)
-        term.near = self.near
-
-
-def finish(term, y, g, typical, room, wanted, lack, rates, search):
-    """Continue a full-map ascent from its first update. Every search
-    writes the same neighbour table; it never becomes part of a replay.
-    """
-    from .._ranks import _run
-
-    steps = len(rates)
-    schedule = y.new_tensor(rates)
-    clock = y.new_ones(1, dtype=xp.int32)
-    epochs = Steps()
-
-    at, deficit, local = y, lack, None
-
-    def advance():
-        term.forces(at, g, deficit)
-        args = at, g, term.radius, deficit, wanted, schedule, clock
-        _run(term.code, b"continue_ranks", args, (len(y), typical), len(y))
-        _run(term.code, b"next_rank", (clock,), (), 1)
-
-    try:
-        for i in range(1, steps):
-            if i in search:
-                if i == min(search - {0}):
-                    local = _SpatialRanks.reserve(term, y, lack)
-                    if local is not None:
-                        epochs.clear()
-                        at, deficit = local.at, local.lack
-                if local is not None:
-                    local.refresh(term, y, lack, room)
-                    wanted.copy_(term.mean_around(local.room))
-                else:
-                    old = term.around
-                    term.search(y)
-                    if term.around is not old:
-                        epochs.clear()
-                    wanted.copy_(term.mean_around(room))
-            epochs.run((), advance)
-    finally:
-        if local is not None:
-            local.restore(term, y, lack)
-            term.near = local.source
-        epochs.clear()

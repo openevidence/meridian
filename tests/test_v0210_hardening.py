@@ -19,19 +19,19 @@ def test_v0210_cpu_kernels_blocks_multiple_of_7919():
     first = np.arange(n, dtype=np.int32)
     last = np.arange(1, n + 1, dtype=np.int32)
     out = np.full(n, 12345.0, dtype=np.float32)
-    own_part(A, B, first, last, out, n, np.float32(1.0))
+    own_part(A, B, first, last, np.empty(0, dtype=np.float32), out, n, np.float32(1.0))
     assert np.all(out != 12345.0), f"Untouched rows at blocks=7919: {int(np.sum(out == 12345.0))}"
-    assert np.allclose(out, -1.0 / 3.0, atol=1e-5)
+    assert np.allclose(out, -((1.0 + 2.0 / 1.5) ** -1.5), atol=1e-5)                          # one row, less at a distance of sqrt(2)
 
     # 2. potential_at honors near == 0 even when end is non-empty (matching CUDA)!
     Q = np.zeros((8, 2), dtype=np.float32)
     S = np.zeros((4, 2), dtype=np.float32)
-    charge = np.empty(0, dtype=np.float32)
+    weight = np.empty(0, dtype=np.float32)
     end = np.array([4], dtype=np.int32)
     box = np.array([-2.0, -2.0, 1.0], dtype=np.float32)
     phi = np.empty((0, 0), dtype=np.float32)
     out_p = np.full(8, 99.0, dtype=np.float32)
-    potential_at(Q, S, charge, end, box, phi, out_p, 8, 0, 0, 1, np.float32(4.0), np.float32(0.5), 0)
+    potential_at(Q, S, weight, end, box, phi, out_p, 8, 0, 0, 1, np.float32(4.0), 0)
     assert np.allclose(out_p, 0.0, atol=1e-6), f"potential_at ignored near=0: {out_p}"
 
 
@@ -118,24 +118,16 @@ def test_v0210_free_memory_subtracts_cgroup_inactive_file_and_warns_below_atlas_
     )
 
 
-def test_v0210_compile_ahead_none_cache_path_and_finish_zero_before():
-    """compile_ahead handles cache_path=None cleanly, and CPU finish clamps before[0]==0 against NaN/Inf."""
+def test_v0210_compile_ahead_none_cache_path_and_a_map_without_any_push():
+    """compile_ahead handles cache_path=None cleanly, and rows too far apart to push each other give no NaN or Inf."""
     from meridian import _kernels_cpu as kc
 
-    # 1. finish with before[0] == 0.0 must not produce NaN/Inf
+    # 1. a total of 0 must not produce NaN/Inf
     N = 16
-    is_far = np.zeros(N, dtype=np.bool_)
-    grad = np.ones((N, 2), dtype=np.float32)
-    pot = np.ones(N, dtype=np.float32)
-    held = np.ones(N, dtype=np.float32)
-    charge = np.ones(N, dtype=np.float32)
-    grad_c = np.ones((N, 2), dtype=np.float32)
-    pot_c = np.ones(N, dtype=np.float32)
-    renewed = np.array([0.0], dtype=np.float64)
-    before = np.array([0.0], dtype=np.float64)
-    total = np.zeros(1, dtype=np.float64)
-    kc.finish(is_far, grad, pot, held, charge, grad_c, pot_c, renewed, before, total, N, np.float32(0.0))
-    assert np.all(np.isfinite(grad)) and np.all(np.isfinite(total))
+    is_far = np.ones(N, dtype=np.bool_)
+    grad, pot, held, load, total = np.zeros((N, 2), np.float32), np.zeros(N, np.float32), np.zeros(N, np.float32), np.ones(N, np.float32), np.zeros(1)
+    kc.finish(is_far, grad, pot, held, np.full(N, 3.0, np.float32), load, total, N, np.float32(0.0), np.float32(0.0))
+    assert np.all(grad == 0.0) and np.all(load == 0.0) and 0.0 < total[0] < 1e-20
 
     # 2. compile_ahead guards cache_path is None without raising TypeError
     class _FakeStats:

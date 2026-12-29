@@ -104,9 +104,7 @@ def test_host_fields_equal_full_padded_convolution(size):
     r = np.random.default_rng(37)
     solver = Mesh()
     n = size
-    rho = solver.density(n)
-    rho[:] = r.normal(size=rho.shape)
-    source = rho.copy()
+    source = r.normal(size=(n, n)).astype("f")
     kernels, explicit = [], []
     for power in (1, 2):
         u = (np.arange(n + 1, dtype="f") * np.float32(0.25)) ** 2
@@ -119,15 +117,15 @@ def test_host_fields_equal_full_padded_convolution(size):
         weights = np.fft.rfft2(whole).real * adjust[idx, None] * adjust[None, :]
         signal = np.fft.rfft2(source.astype(float), s=(2 * n, 2 * n), axes=(0, 1))
         explicit.append(np.fft.irfft2(signal * weights)[:n, :n])
-    one, two = solver.convolve(rho, *kernels, workers=1)
-    for field, expected in zip((one, two), explicit):
-        relative = np.linalg.norm(field - expected) / np.linalg.norm(expected)
-        assert relative < 3e-6
-    retained = one.copy()
-    rho = solver.density(n)
-    rho[:] = source
-    again, = solver.convolve(rho, kernels[0], None, workers=2)
-    np.testing.assert_array_equal(again, retained)
+    for kernel, expected in zip(kernels, explicit):
+        first = None
+        for workers in (1, 2):
+            rho = solver.density(n)
+            rho[:] = source
+            field = solver.convolve(rho, kernel, workers)
+            assert np.linalg.norm(field - expected) / np.linalg.norm(expected) < 3e-6
+            first = field.copy() if first is None else first
+            np.testing.assert_array_equal(field, first)
 
 
 @pytest.mark.parametrize('n', [32, 127, 512])
@@ -144,13 +142,11 @@ def test_planar_fields_do_not_depend_on_fft_workers(n):
         kernel = spectrum(values, sharp, workers)
         rho = mesh.density(n)
         rho[:] = density
-        return tuple(grid.copy() for grid in mesh.convolve(rho, kernel, -kernel, workers))
+        return mesh.convolve(rho, kernel, workers).copy()
 
     reference = field(1)
     for count in (3, 4, 8):
-        actual = field(count)
-        for old, new in zip(reference, actual):
-            np.testing.assert_array_equal(old, new)
+        np.testing.assert_array_equal(field(count), reference)
 
 
 @pytest.mark.parametrize("features", [1, 30, 127])
@@ -222,7 +218,7 @@ def test_host_reconstructs_the_exact_rows_used_by_search(monkeypatch, metric):
     x = np.random.default_rng(183).normal(size=(1079, 19)).astype("f")[:, ::2]
     x[29::17] = x[0]
     model = MERIDIAN(device="cpu", seed=61, metric=metric, n_epochs=10).fit(x)
-    assert len(observed) == 1 and len(observed[0]) < len(x)
+    assert len(observed[0]) < len(x)                      # the first search is that of the rows, later ones are of blocks
     np.testing.assert_array_equal(model._X_ref.numpy(), observed[0])
 
 
@@ -431,7 +427,7 @@ def _check_edge_readers():
 
 
 def test_compact_edges_mask_the_unused_high_nibble():
-    from meridian import _host
+    from meridian import _host, _kernels_cpu
     if not _host.available():
         pytest.skip("requires the compiled CPU wheel")
     rng = np.random.default_rng(478)
@@ -453,19 +449,55 @@ def test_compact_edges_mask_the_unused_high_nibble():
             force = np.empty_like(xy)
             assert _host.invoke('attract', (xy, *graph, force), (n, k, 1.0), 4)
             if graph is plain:
-                expected = force
+                expected = force.copy()
             else:
                 np.testing.assert_array_equal(force, expected)
+            # The mean over a row and the first of its edges: the ids alone, from under the bits of the weights.
+            # A row keeps the more for itself the less it is one of these.
+            near = (k + 1) // 2
+            own, others = xy.astype('d'), xy[ids[:, :near]].astype('d')
+            usual = others.var(1, ddof=1).sum(1) * (1 + 1 / near) if near > 1 else np.zeros(n)
+            away = ((own - others.mean(1)) ** 2).sum(1)
+            keep = .25 + .75 * np.maximum(1 - usual / np.maximum(away, 1e-300), 0)[:, None] * (away > 0)[:, None]
+            mean = (own + others.sum(1)) / (near + 1)
+            for threads in (1, 3, 8):
+                assert _host.invoke('among', (xy, graph[0], force), (n, k, near, 0.25), threads)
+                np.testing.assert_allclose(force, keep * own + (1 - keep) * mean, rtol=0, atol=2e-6)
+            twin = np.empty_like(xy)
+            assert _kernels_cpu.run(b'among', [xp.from_numpy(a) for a in (xy, graph[0], twin)], (n, k, near, 0.25))
+            np.testing.assert_allclose(twin, force, rtol=0, atol=2e-6)
+
+
+@pytest.mark.parametrize("compiled", [True, False])
+def test_the_eigen_solver_ends_a_sweep_whose_last_step_is_nil(compiled, monkeypatch):
+    """In some small exact matrices the last number of a complete sweep is 0. It must not be taken for a matrix that falls apart there."""
+    from meridian import _host
+    from meridian._host.ops import det_eigh, det_eigvalsh_batch
+
+    if compiled and not _host.available():
+        pytest.skip("requires the compiled CPU wheel")
+    if not compiled:
+        monkeypatch.setattr(_host, "invoke", lambda *args: False)
+    r = np.random.default_rng(0)
+    for n in (3, 4):
+        A = r.integers(-2, 3, (3000, n, n)).astype(float)
+        A = np.triu(A) + np.swapaxes(np.triu(A, 1), 1, 2)
+        if n == 3:
+            A[0] = [[1, 0, 1], [0, 0, 1], [1, 1, 0]]
+        w = det_eigvalsh_batch(xp.from_numpy(A)).numpy()
+        np.testing.assert_allclose(np.sort(w, 1), np.linalg.eigvalsh(A), rtol=0, atol=1e-9)
+        for a in A[:300]:
+            w, v = (x.numpy() for x in det_eigh(xp.from_numpy(a)))
+            np.testing.assert_allclose(v @ np.diag(w) @ v.T, a, rtol=0, atol=1e-9)
 
 
 def test_prebuilt_two_dimensional_fit_uses_compiled_kernels(monkeypatch):
     from meridian import MERIDIAN, _host
+    from meridian._repulsion_cuda import CauchyRepulsion2D
     if not _host.available():
         pytest.skip("requires the compiled CPU wheel")
     used = set()
     call = _host.invoke
-    packed = call("rank_layout", (np.empty(2, np.int64),), (5000,))
-    rank_engine = "packed_forces" if packed else "rank_forces"
 
     def observe(name, *args):
         ok = call(name, *args)
@@ -480,8 +512,58 @@ def test_prebuilt_two_dimensional_fit_uses_compiled_kernels(monkeypatch):
     for size in (None, 512):
         y = MERIDIAN(device="cpu", seed=0, grid_size=size).fit_transform(x)
         assert np.isfinite(y).all()
+    y[0] = 1e5                                                                               # no fit leaves a row that far out
+    xp.on_host(lambda: CauchyRepulsion2D(len(y), xp.device("cpu"), 512)(xp.from_numpy(y)))()
     assert {"spread", "near_pairs", "potential_at", "finish", "balance", "step", "team_mates",
-            "attract_far", "link_change", "far_on_all", rank_engine} <= used
+            "attract_far", "link_change", "far_on_all", "rank_order"} <= used
+
+
+def _wide_registers():
+    """Whether this processor has what x86-64-v4 asks for: some kernels exist for it alone, others have a second form."""
+    try:
+        flags = set(next(line for line in open("/proc/cpuinfo") if line.startswith("flags")).split())
+    except (OSError, StopIteration):
+        return False
+    return {"avx512f", "avx512bw", "avx512cd", "avx512dq", "avx512vl"} <= flags
+
+
+def test_no_compiled_kernel_gives_up_during_a_fit(monkeypatch):
+    """A kernel that does not take what it is given leaves the work to its portable twin, without a word and many times slower."""
+    from meridian import MERIDIAN, _host
+
+    if not _host.available():
+        pytest.skip("requires the compiled CPU wheel")
+    invoke, asked, took = _host.invoke, set(), set()
+
+    def observe(name, *args):
+        done = invoke(name, *args)
+        asked.add(name)
+        if done:
+            took.add(name)
+        return done
+
+    monkeypatch.setattr(_host, "invoke", observe)
+    rng = np.random.default_rng(0)
+    x = (4 * rng.normal(size=(8, 12))[rng.integers(8, size=5000)] + rng.normal(size=(5000, 12))).astype("f")
+    for size in (None, 512):                                                                  # all pairs, and a mesh with direct pairs
+        assert np.isfinite(MERIDIAN(device="cpu", seed=0, grid_size=size).fit_transform(x)).all()
+    assert len(took) > 20 and asked - took <= (set() if _wide_registers() else {"weighted_pairs", "two_at_once", "sample_field"})
+
+
+def test_a_call_without_all_of_its_arrays_is_an_error():
+    """It is wrong, and not one that the portable kernel is for."""
+    from meridian import _host
+
+    if not _host.available():
+        pytest.skip("requires the compiled CPU wheel")
+    n = 40
+    y, one = np.random.default_rng(0).normal(size=(n, 2)).astype("f"), np.ones(n, "f")
+    args = y, np.zeros(n, bool), np.array([-6, -6, .5], "f"), one, np.zeros((n, 2), "f"), np.zeros(n, "f"), np.zeros(n, "f")
+    assert _host.invoke("weighted_pairs", args, (n, 7, 4)) == _wide_registers()
+    potential = np.zeros((3, 1)), one[:0]
+    for name, arrays, numbers in (("order_step", (y, y.copy()), (n, 1.0, 1.0, 1.0)), ("order_step", (y, y.copy(), None, y.copy(), one, one), (n,)), ("weigh", potential, (3.0,))):
+        with pytest.raises(RuntimeError, match="without all"):
+            _host.invoke(name, arrays, numbers)
 
 
 @pytest.mark.parametrize('dim', [2, 3])
@@ -546,7 +628,7 @@ def test_joint_field_sampling_includes_all_partial_packets():
 
 
 @pytest.mark.parametrize("shape", [(64, 96), (80, 64), (192, 256)])
-def test_paired_densities_reuse_the_count_spectrum(shape):
+def test_two_densities_from_one_pass_are_those_of_two(shape):
     from meridian import _host
     from meridian._mesh_cpu import Mesh
 
@@ -567,10 +649,9 @@ def test_paired_densities_reuse_the_count_spectrum(shape):
         expected.append(image)
     weights = [rng.normal(size=(shape[1] + 1, shape[0] + 1)).astype('f') for _ in range(2)]
     mesh = Mesh()
-    mesh.begin(*shape, True, False)
+    mesh.begin(*shape, 2)
     reserved = mesh.storage
-    unit = [x.copy() for x in mesh.convolve(expected[0], *weights, 1)]
-    weighted = mesh.convolve(expected[1], weights[0], None, 1)[0].copy()
+    fields = [mesh.convolve(density, kernel, 1, slot=q).copy() for q, (density, kernel) in enumerate(zip(expected, weights))]
     for nt in (1, 4, 8):
         base = mesh.density(*shape)
         other = mesh.density(*shape, slot=1)
@@ -578,43 +659,42 @@ def test_paired_densities_reuse_the_count_spectrum(shape):
             pytest.skip("this CPU uses separate assignments")
         np.testing.assert_array_equal(base, expected[0])
         np.testing.assert_array_equal(other, expected[1])
-        read = mesh.convolve(other, weights[0], None, nt, slot=1)
-        np.testing.assert_array_equal(read[0], weighted)
+        np.testing.assert_array_equal(mesh.convolve(other, weights[1], nt, slot=1), fields[1])
         np.testing.assert_array_equal(base, expected[0])
-        for actual, want in zip(mesh.convolve(base, *weights, nt), unit):
-            np.testing.assert_array_equal(actual, want)
+        np.testing.assert_array_equal(mesh.convolve(base, weights[0], nt), fields[0])
         assert mesh.storage is reserved
 
 
-def test_charged_completion_keeps_the_strict_disk_and_both_energies():
+def test_weighted_pairs_complete_the_open_part_of_the_mesh():
+    """What the mesh leaves to the direct pairs: (1 + d^2 / a)^-a, a = 3 / 2, less its Taylor polynomial of degree 3 at the edge of their range, and the derivatives of both."""
+    from scipy.special import binom
     from meridian import _host
 
     n = 719
     rng = np.random.default_rng(1974)
-    y = rng.uniform(-3, 3, (n, 2)).astype("f")
-    # Include coincident rows and the representable floats around the cut.
+    y = rng.uniform(-6, 6, (n, 2)).astype("f")
+    box = np.array([-6, -6, .5], "f")
+    edge = (4 * .5) ** 2 / 1.5
+    # Include coincident rows and the representable floats around the edge.
     y[:5] = 0
-    y[2:5, 0] = np.nextafter(np.ones(3, "f"), np.array([0, 1, 2], "f"))
-    box = np.array([-3, -3, .25], "f")
+    y[2:5, 0] = np.nextafter(np.full(3, np.sqrt(1.5 * (edge - 1)), "f"), np.array([0, 2, 9], "f"))
     outside = np.zeros(n, bool)
     outside[-13:] = True
-    charge = rng.uniform(.5, 2., size=n).astype("f")
+    weight = rng.uniform(.5, 2., size=n).astype("f")
     delta = y[:, None].astype(float) - y[None, :].astype(float)
-    distance = (delta ** 2).sum(2)
-    support = ((y[:, None] - y[None, :]) ** 2).sum(2) < 1
-    np.fill_diagonal(support, False)
-    support &= ~outside[:, None] & ~outside[None, :]
-    alpha = .32 / .25 ** 2
-    value = support * np.exp(-alpha * (1 + distance)) / (1 + distance)
-    slope = value * (alpha + 1 / (1 + distance))
-    pull = slope * (charge[:, None].astype(float) + charge[None, :])
-    expected = value.sum(1), slope.sum(1), -2 * (pull[:, :, None] * delta).sum(1), value @ charge
+    s = 1 + (delta ** 2).sum(2) / 1.5
+    u = 1 - s / edge
+    support = (u > 0) & ~outside[:, None] & ~outside[None, :] & ~np.eye(n, dtype=bool)
+    value = support * (s ** -1.5 - edge ** -1.5 * sum(binom(q + .5, q) * u ** q for q in range(4)))
+    slope = support * (s ** -2.5 - edge ** -2.5 * sum(binom(q + 1.5, q) * u ** q for q in range(3)))
+    expected = -2 * ((slope * weight)[:, :, None] * delta).sum(1), value @ weight, slope.sum(1)
+    if not _host.available() or not _wide_registers():
+        pytest.skip("this CPU sorts the rows first")
     for nt in (1, 4, 8):
-        actual = tuple(np.zeros_like(a, dtype='f') for a in expected)
-        if not _host.invoke("weighted_pairs", (y, outside, box, charge, *actual), (n, 7, 4, .32), nt):
-            pytest.skip("this CPU stores both derivative fields")
+        actual = tuple(np.zeros_like(a, dtype="f") for a in expected)
+        assert _host.invoke("weighted_pairs", (y, outside, box, weight, *actual), (n, 7, 4), nt)
         for a, b in zip(actual, expected):
-            assert np.linalg.norm(a - b) < 2e-6 * np.linalg.norm(b)
+            assert np.linalg.norm(a - b) < 3e-6 * np.linalg.norm(b)
         if nt == 1:
             first = actual
         else:
@@ -642,23 +722,138 @@ def test_full_rank_tables_keep_ties_and_do_not_push_frozen_rows(n, first, k, kno
         pytest.skip("this CPU uses the portable rank tables")
     assert pack_map(packed, rec.around, first)
     prior = rng.normal(size=(n, 2)).astype("f")
-    lack = rng.normal(size=len(Y)).astype("f")
     numbers = (n, first, near.shape[1], around.shape[1], rec.ranked, len(rec.sizes), rec.middle, _ranks._ENTROPY)
     scales = tuple(x.numpy() for x in rec.fixed)
-    for missing in (None, lack):
-        g, r = prior.copy(), np.empty(n, "f")
-        assert _host.invoke("rank_forces", (Y, near, around, *scales, g, r, missing), numbers, 1)
-        for nt in (1, 4, 8):
-            grad, radii = prior.copy(), np.empty(n, "f")
-            args = (Y, *packed[:2], *scales, grad, radii, missing, packed[2])
-            assert _host.invoke("packed_forces", args, numbers, nt)
-            assert np.linalg.norm((grad-g).astype(float)) <= 3e-6 * np.linalg.norm(g.astype(float))
-            np.testing.assert_allclose(radii, r, atol=0, rtol=2e-6)
-            if nt == 1:
-                first_result = grad, radii
+    g, r = prior.copy(), np.empty(n, "f")
+    assert _host.invoke("rank_forces", (Y, near, around, *scales, g, r), numbers, 1)
+    for nt in (1, 4, 8):
+        grad, radii = prior.copy(), np.empty(n, "f")
+        args = (Y, *packed[:2], *scales, grad, radii, packed[2])
+        assert _host.invoke("packed_forces", args, numbers, nt)
+        assert np.linalg.norm((grad-g).astype(float)) <= 3e-6 * np.linalg.norm(g.astype(float))
+        np.testing.assert_allclose(radii, r, atol=0, rtol=2e-6)
+        if nt == 1:
+            first_result = grad, radii
+        else:
+            np.testing.assert_array_equal(grad, first_result[0])
+            np.testing.assert_array_equal(radii, first_result[1])
+
+
+@pytest.mark.parametrize("n,patches", [(3, 1), (255, 3), (700, 4), (1111, 37), (6000, 90)])
+@xp.on_host
+def test_compiled_and_portable_kernels_of_the_order_force_do_the_same(n, patches, monkeypatch):
+    """From the bytes of the ranks to the pull on every row and the worth of moves. The number of threads changes nothing."""
+    from meridian import _host, _kernels_cpu
+    from meridian._bodies import hang_together, links_between
+    from meridian._targets_cuda import PatchTargets
+
+    if not _host.available():
+        pytest.skip("requires the compiled CPU wheel")
+    names = {"body_ranks", "order_bins", "order_curve", "patch_pull", "patch_change", "changes"}
+    run, seen = _host.run, set()
+
+    def every_way(name, tensors, scalars):
+        name = name.decode() if isinstance(name, bytes) else name
+        if name not in names:
+            return run(name, tensors, scalars)
+        seen.add(name)
+        arrays, numbers = [t.numpy() for t in tensors], [getattr(s, "value", s) for s in scalars]
+        ends = []
+        for threads in (1, 3, 8):
+            ends.append([a.copy() for a in arrays])
+            assert _host.invoke(name, ends[-1], numbers, threads), name
+        for a, *others in zip(*ends):
+            assert all(np.array_equal(a, b) for b in others), name
+        if name != "changes":                                                                 # it has no twin: every proposal is a call of patch_change
+            twin = [a.copy() for a in arrays]
+            assert _kernels_cpu.run(name.encode(), [xp.from_numpy(a) for a in twin], numbers)
+            for q, (a, b) in enumerate(zip(ends[0], twin)):
+                assert np.linalg.norm((a - b).astype(float)) <= 2e-5 * np.linalg.norm(b.astype(float)), (name, q)
+        for a, b in zip(arrays, ends[0]):
+            if a.flags.writeable:
+                a[...] = b
+        return True
+
+    monkeypatch.setattr(_host, "run", every_way)
+    rng = np.random.default_rng(0)
+    put = lambda a, kind: xp.from_numpy(np.ascontiguousarray(a, kind))
+    x = 3 * rng.normal(size=(4, 7))[rng.integers(4, size=n)] + rng.normal(size=(n, 7))
+    centre = x[rng.choice(n, patches, replace=n < patches)]
+    order = np.argsort(((x[:, None] - centre) ** 2).sum(2), axis=1)[:, :min(3, patches)]
+    share = np.array([.6, .3, .1])[:order.shape[1]]
+    share = np.broadcast_to(share / share.sum(), order.shape)
+    mass = np.bincount(order.ravel(), share.ravel(), patches)
+    near = np.exp(-((centre[:, None] - centre) ** 2).sum(2) / 20) * np.sqrt(mass[:, None] * mass)
+    together = hang_together(links_between(put(near + 1e-9, "d"), n), put(mass, "f"))
+    T = PatchTargets(put(x, "f"), put(order, np.int64), put(share, "f"), patches, .3, together)
+    y = put(2 * x[:, :2] + rng.normal(size=(n, 2)), "f")
+    z, v = put(centre[:, :2] * 2, "f"), put(rng.random(patches), "f")
+    assert np.isfinite(T(y, z, v, xp.empty_like(y)).numpy()).all()
+    row = np.sort(rng.choice(n, max(1, n // 3), replace=False)).astype(np.int32)
+    own, steps = rng.integers(0, 5, len(row)), rng.normal(size=(6, 5, 2)).astype("f") * 4
+    a = y.numpy()[row]
+    offered = T.trials(put(a, "f"), put(steps, "f"), put(own, np.int64), put(row, np.int32), z, v).numpy()
+    for t in range(6):
+        alone = T.change(put(a, "f"), put(a + steps[t, own], "f"), put(row, np.int32), z, v).numpy()
+        np.testing.assert_allclose(offered[t], alone, atol=2e-5 * np.abs(alone).max(), rtol=1e-4)
+    assert seen == names
+
+
+@pytest.mark.parametrize("n,k,d", [(5, 2, 3), (12, 3, 2), (18, 4, 3), (70, 15, 17), (900, 15, 50), (2500, 21, 8), (700, 64, 20)])
+@xp.on_host
+def test_compiled_and_portable_kernels_of_the_descent_do_the_same(n, k, d, monkeypatch):
+    """For the arguments of a whole descent, some of whose rows are copies of others. The number of threads changes nothing."""
+    from scipy.spatial import cKDTree
+    from meridian import _host, _kernels_cpu
+    from meridian._order import descend, width
+    from meridian._ranks import kept_ranks
+
+    if not _host.available():
+        pytest.skip("requires the compiled CPU wheel")
+    names = {"group_sums", "rank_profile", "ranks_around", "found_order", "found_ground", "rank_order", "carried_by", "pass_on", "order_step"}
+    run, seen = _host.run, set()
+
+    def every_way(name, tensors, scalars):
+        name = name.decode() if isinstance(name, bytes) else name
+        if name not in names:
+            return run(name, tensors, scalars)
+        seen.add(name)
+        arrays, numbers = [None if t is None else t.numpy() for t in tensors], [getattr(s, "value", s) for s in scalars]
+        ends = []
+        for threads in (1, 3, 8):
+            ends.append([None if a is None else a.copy() for a in arrays])
+            assert _host.invoke(name, ends[-1], numbers, threads), name
+        twin = [None if a is None else a.copy() for a in arrays]
+        assert _kernels_cpu.run(name.encode(), [None if a is None else xp.from_numpy(a) for a in twin], scalars)
+        for q, (a, *others, b) in enumerate(zip(*ends, twin)):
+            if a is None:
+                continue
+            assert all(np.array_equal(a, c) for c in others), (name, q)
+            if name == "rank_order" and q in (2, 3):  # a list may come back in another order
+                assert np.array_equal(np.sort(a, 1), np.sort(b, 1))
+            elif name == "ranks_around" and q == 9:  # two packed ranks, each 2048 log2 of it; rounding decides which rank a row has that is as far away as several known neighbours, or a copy
+                far = np.maximum(np.abs((a >> 16 & 0xffff) - (b >> 16 & 0xffff)), np.abs((a & 0xffff) - (b & 0xffff)))
+                assert (far > 2).mean() < 1e-2
+            elif a.dtype.kind == "f":  # rounding decides which of two rows is farther if they are as far to the last bit, and where in the ring a pull at a border goes
+                limit = {12: 2e-2, 14: 1e-2}.get(q, 1e-4) if name == "rank_order" else 1e-4
+                assert np.linalg.norm((a - b).astype(float)) <= limit * np.linalg.norm(b.astype(float)), (name, q)
+                assert np.median(np.abs((a - b).astype(float))) <= 1e-5 * np.abs(b).max(), (name, q)
             else:
-                np.testing.assert_array_equal(grad, first_result[0])
-                np.testing.assert_array_equal(radii, first_result[1])
+                assert np.array_equal(a, b), (name, q)
+        for a, b in zip(arrays, ends[0]):
+            if a is not None and a.flags.writeable:
+                a[...] = b
+        return True
+
+    monkeypatch.setattr(_host, "run", every_way)
+    rng = np.random.default_rng(0)
+    x = (6 * rng.normal(size=(3, d))[rng.integers(0, 3, n)] + rng.normal(size=(n, d))).astype("f")
+    x[n // 2: n // 2 + n // 20] = x[0]
+    y = (x[:, :2] + .2 * rng.normal(size=(n, 2))).astype("f")
+    known = min(4 * k, n - 1)
+    near = cKDTree(x).query(x, k=known + 1)[1][:, 1:][:, kept_ranks(k, known)[0]].astype(np.int32)
+    z = descend(xp.from_numpy(y), xp.from_numpy(x), xp.from_numpy(near.copy()), k, known, 40).numpy()
+    assert np.isfinite(z).all() and seen >= names - ({"group_sums", "carried_by", "pass_on"} if n - 1 <= width(k) else set())
 
 
 def test_query_products_keep_one_complete_chart_in_a_small_workspace(monkeypatch):
@@ -741,12 +936,47 @@ def test_mutual_rows_keep_root_order_and_bridge_multiplicity():
         np.testing.assert_array_equal(values[2].toarray(), bridges)
 
 
+@pytest.mark.parametrize("n,patches", [(5, 1), (300, 4), (4001, 37)])
+@xp.on_host
+def test_compiled_and_portable_weights_of_the_push_are_the_same(n, patches, monkeypatch):
+    """Epoch by epoch, each from the weights of the last one."""
+    from meridian import _host
+    from meridian._bodies import hang_together, links_between
+    from meridian._repulsion_cuda import PatchBalance
+
+    if not _host.available():
+        pytest.skip("requires the compiled CPU wheel")
+    rng, run, called = np.random.default_rng(1), _host.run, []
+    put = lambda a, kind: xp.from_numpy(np.ascontiguousarray(a, kind))
+    order, share = rng.integers(patches, size=(n, 3)), rng.dirichlet(np.ones(3), n)
+    order[:patches, 0] = np.arange(patches)
+    links = links_between(put(rng.random((patches, patches)) ** 4 + np.eye(patches), "d"), n)
+    together = hang_together(links, put(np.bincount(order.ravel(), share.ravel(), patches), "f"))
+    place = rng.normal(size=(patches, 4))
+    apart = put(np.linalg.norm(place[:, None] - place, axis=2), "f")
+    parts = put(order, np.int64), put(share, "f"), links, put(rng.random(n) + .3, "f"), together, apart
+    epochs = [(put(rng.random(n) ** 3 * n, "f"), put(rng.random(n) * 9 + .1, "f")) for _ in range(6)]
+
+    def ends(host):
+        monkeypatch.setattr(_host, "run", host)
+        balance = PatchBalance(*parts)
+        for load, count in epochs:
+            balance.update(load, count, load.double().sum())
+        return balance.weight.numpy()
+
+    def counted(name, *args):
+        called.append(name)
+        return run(name, *args)
+    np.testing.assert_allclose(ends(counted), ends(lambda *args: False), rtol=2e-5)
+    assert called.count("weigh") == len(epochs)
+
+
 def test_competing_translations_reuse_patch_rows_and_edges_in_order():
     from meridian import _host
     if not _host.available():
         pytest.skip("requires the compiled CPU wheel")
     rng = np.random.default_rng(872)
-    n, m, k, trials = 513, 33, 15, 5
+    n, m, k, trials = 515, 33, 15, 5                                                          # the last panel has three rows, and the last one of them moves
     xy = rng.normal(size=(n, 2)).astype('f')
     delta = rng.normal(size=(trials, 7, 2)).astype('f')
     active = rng.random((trials, 7)) < .5
@@ -756,19 +986,10 @@ def test_competing_translations_reuse_patch_rows_and_edges_in_order():
     piece[1::2] = -1
     request = np.full(n, -1, 'i')
     request[rows] = np.arange(len(rows))
-    # Short, non-contiguous runs include the last code in a three-byte row.
-    component = rng.integers(-1, 3, n, dtype='i')
-    component[:3] = 0
-    component[3:256] = 1
-    base, size = np.empty(n, 'i8'), np.empty(1, 'i8')
-    starts = np.array([0, 5, 17, m], 'i')
-    columns = rng.permutation(m).astype('i')
-    assert _host.invoke('target_layout', (component, starts, columns, base, size))
-    code = rng.integers(256, size=size[0], dtype='u1')
+    code = rng.integers(256, size=n * m, dtype='u1')
     def data(*shape):
         return rng.random(shape, dtype='f')
-    table = (data(m, 2), data(m), data(m), code, base, component, starts,
-             columns, data(3, 2), data(3, 3), data(n))
+    table = data(m, 4), code, data(2), data(1 + m, 4 * 64)
     src = xy[rows]
     expected = np.zeros((trials, len(rows)), 'f')
     edge_cost = np.empty_like(expected)
@@ -782,14 +1003,14 @@ def test_competing_translations_reuse_patch_rows_and_edges_in_order():
     for i, shift in enumerate(delta):
         moved = src + shift[order]
         args = src, moved, rows, *table, expected[i]
-        assert _host.invoke('patch_change', args, (len(rows), 1.21, .91), 1)
+        assert _host.invoke('patch_change', args, (len(rows), n, m, 1.21), 1)
         args = xy, moved, rows, piece, *graph, *far, edge_cost[i]
         assert _host.invoke('link_change', args, params, 1)
     edge_cost[~active[:, order]] = 0
     for threads in (1, 4, 8):
         actual = np.zeros_like(expected)
         args = src, delta, order, request, *table, actual
-        assert _host.invoke('changes', args, (n, len(rows), 7, 1.21, .91), threads)
+        assert _host.invoke('changes', args, (n, len(rows), 7, m, 1.21), threads)
         np.testing.assert_array_equal(actual, expected)
         actual.fill(np.nan)
         args = xy, delta, rows, piece, *graph, *far, active, actual
@@ -903,32 +1124,21 @@ def test_packed_real_transform_with_unaligned_storage(shape):
         pytest.skip("this processor uses the portable transform")
     rng = np.random.default_rng(543)
     grid = rng.standard_normal(shape, dtype=np.float32)
-    signal = fft.rfft2(grid.astype(float), s=(2*m, 2*n))
-    expected, filters = [], []
-    for _ in range(2):
-        quarter = rng.standard_normal((n + 1, m + 1), dtype=np.float32)
-        full = np.concatenate((quarter.T, quarter.T[-2:0:-1]))
-        expected.append(fft.irfft2(signal * full)[:m, :n])
-        filters.append(_pack(quarter, 1))
-    length = 2 * m * len(filters[0])
-    buffers = [np.full(length + 2, np.nan, dtype="f") for _ in range(2)]
-    first, second = (b[1:-1] for b in buffers)
-    reference = []
+    quarter = rng.standard_normal((n + 1, m + 1), dtype=np.float32)
+    full = np.concatenate((quarter.T, quarter.T[-2:0:-1]))
+    expected = fft.irfft2(fft.rfft2(grid.astype(float), s=(2*m, 2*n)) * full)[:m, :n]
+    kernel, reference = _pack(quarter, 1), None
+    buffer = np.full(2 * m * len(kernel) + 2, np.nan, dtype="f")
+    inside = buffer[1:-1]
     for workers in (1, 4, 8):
-        for two in (True, False):
-            first[:] = second[:] = np.nan
-            first[:m*n] = grid.ravel()
-            args = first, second if two else None, filters[0], filters[1] if two else None
-            assert _host.invoke("convolve", args, shape, workers)
-            outputs = (first, second) if two else (first,)
-            for j, value in enumerate(outputs):
-                actual = value[:m*n].reshape(shape)
-                error = np.linalg.norm(actual - expected[j]) / np.linalg.norm(expected[j])
-                assert error < 3e-6
-                if j == len(reference):
-                    reference.append(actual.copy())
-                np.testing.assert_array_equal(actual, reference[j])
-            assert all(np.isnan(b[[0, -1]]).all() for b in buffers)
+        inside[:] = np.nan
+        inside[:m*n] = grid.ravel()
+        assert _host.invoke("convolve", (inside, kernel), shape, workers)
+        actual = inside[:m*n].reshape(shape)
+        assert np.linalg.norm(actual - expected) / np.linalg.norm(expected) < 3e-6
+        reference = actual.copy() if reference is None else reference
+        np.testing.assert_array_equal(actual, reference)
+        assert np.isnan(buffer[[0, -1]]).all()
 
 
 def test_load_legacy_torch_zip_checkpoint_without_torch(tmp_path, monkeypatch):

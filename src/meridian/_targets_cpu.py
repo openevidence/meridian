@@ -21,7 +21,7 @@ def _inv(sd):
     return np.divide(1, sd, out=np.zeros_like(sd), where=sd > 1e-9).astype(np.float32)
 
 
-def encode(dist, step, row, patch, q, rows, valid, weight, bins, warp):
+def encode(dist, step, row, patch, q, rows, bins, warp):
     nr, nc = len(row), len(rows)
     on = patch >= 0
     count = xp.bincount(patch[on], minlength=nc)
@@ -40,7 +40,7 @@ def encode(dist, step, row, patch, q, rows, valid, weight, bins, warp):
         from ._host.portable import _layout
         base, length = _layout(group, first)
     n = rows.clamp_min(1.0)
-    size, active = n.numpy(), valid.numpy()
+    size = n.numpy()
     stats = np.empty((min(nr, step), 4), np.float64)
 
     def distances():
@@ -58,7 +58,6 @@ def encode(dist, step, row, patch, q, rows, valid, weight, bins, warp):
                 from ._host.portable import _rows, _collect
                 _compute(_rows, a, c, first, cols, qm, root, stats)
                 _collect(stats, c, lo, hi, s1, s2)
-        lo[~active] = hi[~active] = 0
         mean = s1 / size
         return lo, hi, mean, _inv(np.sqrt(np.maximum(0, s2 / size - mean * mean)))
 
@@ -115,8 +114,5 @@ def encode(dist, step, row, patch, q, rows, valid, weight, bins, warp):
             from ._cpu import _compute
             from ._host.portable import _pack
             _compute(_pack, a, c, first, cols, base[i:], low, width, code)
-    decode = np.stack([(low - avg) * inv, width * inv], 1).astype('f')
-    weight = xp.ones(nr) if weight is None else weight.reshape(-1).contiguous()
-    return {"code": xp.from_numpy(code), "base": xp.from_numpy(base), "row": row, "first": offsets,
-            "member": member, "q": q, "decode": xp.from_numpy(decode), "weight": weight, "n_row": n,
-            "nc": nc, "fit": xp.zeros((nc, 3)), "fresh": False}
+    decode = np.concatenate([(low - avg) * inv, width * inv]).astype('f')
+    return xp.from_numpy(code), xp.from_numpy(decode), member, q

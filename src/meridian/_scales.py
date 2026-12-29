@@ -1,7 +1,7 @@
 """The scales that the kernel of a map has passed (2-D maps).
 
 Every level of far links is kept as a scale of its own, by the KL divergence between its links and the
-similarities of the map under a Cauchy kernel that holds as many rows as they reach.
+similarities of the map under a kernel that holds as many rows as they reach.
 """
 from __future__ import annotations
 
@@ -31,4 +31,4 @@ class CoarseScales:
         else:
             for push, (weight, width) in zip(self.pushes, self.now):
                 if weight > 0.0:
-                    out.add_(push(Y / width, normalised=False)[0], alpha=weight / width)
+                    out.add_(push(Y / width, balanced=False)[0], alpha=weight / width)

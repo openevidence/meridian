@@ -1,127 +1,205 @@
 """Row-to-patch distance correlation on the device: the global-order force of `optimize_all_rows`."""
 from __future__ import annotations
 
-import math
+import numpy as np
 
 from . import _arrays as xp
 
 from ._opt_cuda import _launch_ex
 from ._population import _normalize_b_rows, compute_patch_moments_x
 
-_BINS = 1 << 14
-_WARP = 64.0
+_BINS = 1 << 14                           # of the distances in the data, for their ranks
+_WARP = 64.0                              # these bins are even in ln(1 + 64 x), x from 0 to 1 the distance between the least and the largest
 
-_SRC = r"""
-extern "C" __global__ void patch_pull(const float2* __restrict__ Y, const float4* __restrict__ patch,
-    const unsigned char* __restrict__ code, const long long* __restrict__ base,
-    const int* __restrict__ comp_row, const int* __restrict__ first,
-    const float* __restrict__ decode, const float* __restrict__ fit, const float* __restrict__ weight,
-    float* __restrict__ out, double* __restrict__ sums, const float* slots, const int N, const float b2, const float initial, int parts, int nc) {
-    const float root = slots ? slots[2] : initial;
+_PLACES, _FINE, _FINER = 64, 22, 20       # places of a curve: two to every factor 2 of a squared distance, from 1 on; eight inside of a body, where all distances are within a few times each other. A place is told by the bits of the float32: all but the last 22 or 20
+_ROWS = 1 << 12                           # rows that tell the curves, as many from every patch
+
+_COMMON = r"""
+// A curve in four rows of PLACES numbers, a column for every bin of the squared distance: offset and slope of E (two rows, pairwise), the integral of E up to where the bin begins, and the root of the distance there.
+// A bin is the exponent of the squared distance and the first bits of its mantissa. Curve 0 is that of all pairs, 1 + j that of the body around patch j.
+template<int fine> __device__ __forceinline__ int bin_of(float e) { return min(max((__float_as_int(e) - 0x3f800000) >> fine, 0), PLACES - 1); }
+// What it is worth to a pair of rank T to be as far apart as a, the root of the distance: the integral of T - E.
+__device__ __forceinline__ float worth(const float* curve, float e, float a, float T) {
+    const int k = bin_of<FINE>(e);
+    const float from = curve[3 * PLACES + k], t = a - from;
+    return T * a - (curve[2 * PLACES + k] + t * (curve[2 * k] + curve[2 * k + 1] * (from + 0.5f * t)));
+}
+// The ranks of row i, a byte a patch: words of four patches, 256 rows side by side.
+__device__ __forceinline__ const unsigned char* ranks_of(const unsigned char* code, const long long i, const int n) { return code + i / 256 * 256 * ((n + 3) & -4) + 4 * (i % 256); }
+""".replace("PLACES", str(_PLACES)).replace("FINE", str(_FINE))
+
+
+def _begins() -> str:
+    """The roots of the distances at which the places begin, and the last one ends: for all pairs, and inside of a body."""
+    def roots(fine):
+        e = (0x3F800000 + (np.arange(_PLACES + 1) << fine)).astype(np.int32).view(np.float32).astype(np.float64)
+        return ", ".join(repr(float(a)) for a in np.sqrt(np.sqrt(e)))
+    return "{%s}, {%s}" % (roots(_FINE), roots(_FINER))
+
+
+_SRC = _COMMON + r"""
+// What the codes of the ranks among all pairs ask for inside of a body: the rank in the column of a patch, if every row counts by its share in the body around that patch, in units of its spread, 12^(-1/2). A block takes
+// four columns, a thread its rows.
+extern "C" __global__ void body_ranks(const unsigned char* __restrict__ code, const int* __restrict__ main, const float* __restrict__ share, float* __restrict__ goal, const int N, const int n) {
+    __shared__ double sum[4][256];
+    const int four = 4 * blockIdx.x, t = threadIdx.x;
+    if (four >= n) return;
+    for (int q = 0; q < 4; ++q) sum[q][t] = 0.;
+    __syncthreads();
+    for (long long i = t; i < N; i += 256) {
+        const unsigned cs = *(const unsigned*)(ranks_of(code, i, n) + 256LL * four);
+        const float* const w = share + (long long)main[i] * n + four;
+        for (int q = 0; q < 4 && four + q < n; ++q) atomicAdd(&sum[q][(cs >> (8 * q)) & 255u], (double)w[q]);
+    }
+    __syncthreads();
+    for (int q = 0; q < 4 && four + q < n; ++q) {
+        double below = 0., all = 0.;
+        for (int k = 0; k < 256; ++k) { if (k < t) below += sum[q][k]; all += sum[q][k]; }
+        goal[256LL * (four + q) + t] = (float)(sqrt(12.) * ((below + 0.5 * sum[q][t]) / fmax(all, 1e-300) - 0.5));
+    }
+}
+// For every bin the weight of the pairs in it, and the weighted sums of the root a of their distance and of the rank T that is asked for: over all pairs, and in every body, whose distances are told in units of
+// their mean square there. each: for how many rows one of the sample stands. A block takes a patch, a thread rows of the sample.
+extern "C" __global__ void order_bins(const float2* __restrict__ Y, const float4* __restrict__ patch, const unsigned char* __restrict__ code, const float* __restrict__ decode, const int* __restrict__ main,
+    const float* __restrict__ share, const float* __restrict__ goal, const int* __restrict__ sample, const float* __restrict__ each, float* __restrict__ unit, double* __restrict__ bins, const int rows, const int n, const float b2) {
+    __shared__ double all[2], part[6][PLACES];
+    const int j = blockIdx.x, t = threadIdx.x;
+    if (j >= n) return;
+    if (t < 2) all[t] = 0.;
+    if (t < PLACES) for (int q = 0; q < 6; ++q) part[q][t] = 0.;
+    __syncthreads();
+    const float4 z = patch[j];
+    double w = 0., d = 0.;
+    for (int s = t; s < rows; s += blockDim.x) {
+        const int i = sample[s];
+        const float u = each[s] * share[(long long)main[i] * n + j], dx = Y[i].x - z.x, dy = Y[i].y - z.y;
+        w += u; d += (double)u * (dx * dx + dy * dy + z.z);
+    }
+    atomicAdd(&all[0], w); atomicAdd(&all[1], d);
+    __syncthreads();
+    const float wide = all[0] > 0. ? fmaxf((float)(all[1] / all[0]), 1e-20f) : 1e12f;      // a body that no row of the sample tells adds nothing
+    for (int s = t; s < rows; s += blockDim.x) {
+        const int i = sample[s], c = ranks_of(code, i, n)[256LL * (j & -4) + (j & 3)];
+        const float h = each[s], u = h * share[(long long)main[i] * n + j], dx = Y[i].x - z.x, dy = Y[i].y - z.y, far = dx * dx + dy * dy + z.z, e = far + b2, f = 1.f + far / wide;
+        const int k = bin_of<FINE>(e), q = bin_of<FINER>(f);
+        atomicAdd(&part[0][k], (double)h); atomicAdd(&part[1][k], (double)(h * sqrtf(sqrtf(e)))); atomicAdd(&part[2][k], (double)(h * (decode[0] + decode[1] * (float)c)));
+        atomicAdd(&part[3][q], (double)u); atomicAdd(&part[4][q], (double)(u * sqrtf(sqrtf(f)))); atomicAdd(&part[5][q], (double)(u * goal[256LL * j + c]));
+    }
+    __syncthreads();
+    if (t == 0) unit[j] = wide;
+    if (t < PLACES) for (int q = 0; q < 3; ++q) {
+        if (part[0][t] > 0.) atomicAdd(bins + 3 * t + q, z.w * part[q][t]);
+        bins[3LL * (PLACES * (1LL + j) + t) + q] = part[3 + q][t];
+    }
+}
+// The curve through the means of these bins, straight between the places where one bin ends and the next begins. The first and the last bin go on as steeply as the curve comes to their means, for no longer than it took.
+// A bin of n rows' worth of pairs counts as n against one of the straight line through all pairs: a pair that is as far apart as no others would else be told by itself alone, and that it is right where it is.
+// size: how many rows of the sample tell every curve, if all counted alike. A block takes a curve, a thread a bin.
+__constant__ double root_at[2][PLACES + 1] = {BEGINS};
+extern "C" __global__ void order_curve(const double* __restrict__ bins, const double* __restrict__ size, float* __restrict__ curve, const int nc) {
+    __shared__ double m[PLACES], a[PLACES], T[PLACES], v[PLACES + 1], gain[PLACES];
+    const int c = blockIdx.x, k = threadIdx.x;
+    if (c >= nc) return;
+    const double* const mine = bins + 3LL * PLACES * c + 3 * k;
+    float* const out = curve + 4LL * PLACES * c;
+    const double here = root_at[c > 0][k], end = root_at[c > 0][k + 1];
+    m[k] = mine[0] > 0. ? mine[0] : 0.;
+    a[k] = mine[1] / fmax(mine[0], 1e-300); T[k] = mine[2] / fmax(mine[0], 1e-300);
+    __syncthreads();
+    int next = k, last = k - 1;                                     // the bins with pairs that come next and before
+    while (next < PLACES && !(m[next] > 0.)) ++next;
+    while (last >= 0 && !(m[last] > 0.)) --last;
+    v[k] = next == PLACES ? 0. : last < 0 ? T[next] : T[last] + (T[next] - T[last]) * fmin(fmax((here - a[last]) / fmax(a[next] - a[last], 1e-300), 0.), 1.);
+    if (k == PLACES - 1) v[PLACES] = 0.;
+    __syncthreads();
+    const bool some = m[k] > 0.;
+    int after = k + 1;
+    while (after < PLACES && !(m[after] > 0.)) ++after;
+    const double before_mean = fmax(a[k] - here, 1e-300), past_mean = fmax(end - a[k], 1e-300);
+    double low = v[k], high = v[k + 1];
+    if (some && last < 0) low = after < PLACES ? T[k] - (high - T[k]) * fmin((a[k] - here) / past_mean, 1.) : T[k];
+    if (some && after == PLACES) high = last >= 0 ? T[k] + (T[k] - low) * fmin((end - a[k]) / before_mean, 1.) : T[k];
+    __syncthreads();
+    if (k == 0) {
+        double all = 0., am = 0., Tm = 0., aa = 0., aT = 0.;
+        for (int q = 0; q < PLACES; ++q) all += m[q];
+        for (int q = 0; q < PLACES; ++q) if (m[q] > 0.) { am += m[q] / all * a[q]; Tm += m[q] / all * T[q]; }
+        for (int q = 0; q < PLACES; ++q) if (m[q] > 0.) { aa += m[q] / all * (a[q] - am) * (a[q] - am); aT += m[q] / all * (a[q] - am) * (T[q] - Tm); }
+        v[0] = all; v[1] = aa > 1e-12 ? fmax(aT / aa, 0.) : 0.; v[2] = Tm - v[1] * am;
+    }
+    __syncthreads();
+    const double n = v[0] > 0. ? m[k] / v[0] * size[c] : 0., one = 1. / (n + 1.);
+    low += one * (v[2] + v[1] * here - low); high += one * (v[2] + v[1] * end - high);
+    const double slope = (high - low) / (end - here);
+    gain[k] = 0.5 * (low + high) * (end - here);
+    out[2 * k] = (float)(low - slope * here); out[2 * k + 1] = (float)slope; out[3 * PLACES + k] = (float)here;
+    __syncthreads();
+    if (k == 0) {
+        double sum = 0.;
+        for (int q = 0; q < PLACES; ++q) { out[2 * PLACES + q] = (float)sum; sum += gain[q]; }
+    }
+}
+// The force on every row: from all patches, and once more from those of its body, by the curve around each of them.
+extern "C" __global__ void patch_pull(const float2* __restrict__ Y, const float4* __restrict__ patch, const unsigned char* __restrict__ code, const float* __restrict__ decode, const float* __restrict__ curve,
+    const int* __restrict__ main, const float* __restrict__ share, const float* __restrict__ goal, const float* __restrict__ unit, float* __restrict__ out, const int N, const int n, const float b2) {
     const long long i = (long long)blockIdx.x * 256 + threadIdx.x;
-    const unsigned mask = __ballot_sync(0xffffffffu, i < N);
     if (i >= N) return;
-    const int c = comp_row ? comp_row[i] : 0;
-    if (c < 0) return;
-    const unsigned char* at = code + base[blockIdx.x] + threadIdx.x * 4;
-    const float lo = decode[2 * c], step = decode[2 * c + 1];
-    const float r0 = sqrtf(b2), a0 = sqrtf(r0);
-    const float mean_T = fit[3 * c], slope = fit[3 * c + 1] / root, mean_a = root * (fit[3 * c + 2] + a0) - a0;
+    const unsigned char* const at = ranks_of(code, i, n);
+    const float lo = decode[0], step = decode[1];
+    const float* const own = share + (long long)main[i] * n;
     const float2 y = Y[i];
-    const int begin = first[c], n = first[c + 1] - begin;
-    float gx = 0.f, gy = 0.f, s0 = 0.f, s1 = 0.f, s2 = 0.f, s3 = 0.f;
+    float gx = 0.f, gy = 0.f;
     #pragma unroll 2
     for (int block = 0; block < n; block += 4) {
-        unsigned cs = *(const unsigned*)(at + 256LL * block);
+        const unsigned cs = *(const unsigned*)(at + 256LL * block);
         #pragma unroll
         for (int jj = 0; jj < 4; ++jj) {
-            int j = block + jj;
+            const int j = block + jj;
             if (j >= n) continue;
-            float4 z = patch[begin + j];
-            float dx = y.x - z.x, dy = y.y - z.y, e = fmaxf(dx * dx + dy * dy + z.z, 0.f);
-            float r = sqrtf(e + b2), sr = sqrtf(r), a = e / ((r + r0) * (sr + a0)), w = z.w;
-            float T = lo + step * (float)((cs >> (8 * jj)) & 255u);
-            float g = -0.5f * w * (T - mean_T - slope * (a - mean_a)) / (sr * r);
+            const float4 z = patch[j];
+            const float dx = y.x - z.x, dy = y.y - z.y, far = dx * dx + dy * dy + z.z, e = far + b2, r = sqrtf(e), a = sqrtf(r);
+            const int k = bin_of<FINE>(e), c = (cs >> (8 * jj)) & 255u;
+            float g = z.w * (lo + step * (float)c - curve[2 * k] - curve[2 * k + 1] * a) / (a * r);
+            const float u = unit[j], f = (u + far) / u, s = sqrtf(u + far);
+            const float* const line = curve + 4LL * PLACES * (1 + j);
+            const int q = bin_of<FINER>(f);
+            g += own[j] * (goal[256LL * j + c] - line[2 * q] - line[2 * q + 1] * sqrtf(sqrtf(f))) / (s * sqrtf(s));
             gx += g * dx; gy += g * dy;
-            s0 += w * a; s1 += w * a * a; s2 += w * T; s3 += w * T * a;
         }
     }
-    const float m = (weight ? weight[i] : 1.f) / (float)N;
-    out[2 * i] += m * gx; out[2 * i + 1] += m * gy;
-    double partial[4] = {s0, s1, s2, s3};
-    if (comp_row) {
-        #pragma unroll
-        for (int b = 0; b < 4; ++b) atomicAdd(sums + 4LL * (nc * (blockIdx.x % parts) + c) + b, partial[b]);
-    } else {
-        int lane = threadIdx.x % 32;
-        #pragma unroll
-        for (int k = 16; k; k /= 2) {
-            #pragma unroll
-            for (int b = 0; b < 4; ++b) {
-                double other = __shfl_down_sync(mask, partial[b], k);
-                if (lane + k < __popc(mask)) partial[b] += other;
-            }
-        }
-        if (!lane) {
-            #pragma unroll
-            for (int b = 0; b < 4; ++b) sums[4 * (i / 32) + b] = partial[b];
-        }
-    }
+    const float m = -0.5f / (float)N;
+    out[2 * i] = m * gx; out[2 * i + 1] = m * gy;
 }
-extern "C" __global__ void patch_change(const float2* __restrict__ A, const float2* __restrict__ B, const int* __restrict__ row, const float2* __restrict__ Z, const float* __restrict__ var,
-    const float* __restrict__ q, const unsigned char* __restrict__ code, const long long* __restrict__ base, const int* __restrict__ comp_row, const int* __restrict__ first,
-    const int* __restrict__ member, const float* __restrict__ decode, const float* __restrict__ fit, const float* __restrict__ weight, float* __restrict__ out, const int n_row, const float b2, const float root) {
+// What moves of single rows from A to B cost among all pairs: what their pairs were worth before, less what they are worth after.
+extern "C" __global__ void patch_change(const float2* __restrict__ A, const float2* __restrict__ B, const int* __restrict__ row, const float4* __restrict__ patch, const unsigned char* __restrict__ code, const float* __restrict__ decode,
+    const float* __restrict__ curve, float* __restrict__ out, const int n_row, const int N, const int n, const float b2) {
     const long long r = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     if (r >= n_row) return;
-    const int i = row[r], c = comp_row ? comp_row[i] : 0;
-    if (c < 0) return;
-    const unsigned char* at = code + base[i / 256] + 4 * (i % 256);
-    const float lo = decode[2 * c], step = decode[2 * c + 1], mean_T = fit[3 * c], slope = fit[3 * c + 1] / root;
-    const float mean = root * (fit[3 * c + 2] + sqrtf(sqrtf(b2)));
-    const int begin = first[c], n = first[c + 1] - begin;
+    const unsigned char* const at = ranks_of(code, row[r], n);
     float s = 0.f;
     for (int m = 0; m < n; ++m) {
-        const int l = member[begin + m];
-        const float ax = A[r].x - Z[l].x, ay = A[r].y - Z[l].y, bx = B[r].x - Z[l].x, by = B[r].y - Z[l].y;
-        const float a = sqrtf(sqrtf(fmaxf(ax * ax + ay * ay + var[l], 0.f) + b2)), b = sqrtf(sqrtf(fmaxf(bx * bx + by * by + var[l], 0.f) + b2));
-        const float T = lo + step * (float)at[256LL * (m & -4) + (m & 3)] - mean_T;
-        s -= q[l] * (b - a) * (T - 0.5f * slope * (a + b - 2.f * mean));
+        const float4 z = patch[m];
+        const float ax = A[r].x - z.x, ay = A[r].y - z.y, bx = B[r].x - z.x, by = B[r].y - z.y;
+        const float ea = ax * ax + ay * ay + z.z + b2, eb = bx * bx + by * by + z.z + b2;
+        const float T = decode[0] + decode[1] * (float)at[256LL * (m & -4) + (m & 3)];
+        s -= z.w * (worth(curve, eb, sqrtf(sqrtf(eb)), T) - worth(curve, ea, sqrtf(sqrtf(ea)), T));
     }
-    out[r] += (weight ? weight[i] : 1.f) * s;
+    out[r] = s;
 }
-extern "C" __global__ void regress(const double* __restrict__ m, const double* __restrict__ n_row, float* __restrict__ fit, const int nc) {
-    const int c = blockIdx.x * blockDim.x + threadIdx.x;
-    if (c >= nc) return;
-    const double inv = 1.0 / n_row[c], ma = m[4 * c] * inv, ma2 = m[4 * c + 1] * inv, mT = m[4 * c + 2] * inv, mTa = m[4 * c + 3] * inv;
-    const double spread = ma2 - ma * ma;
-    fit[3 * c] = (float)mT;
-    fit[3 * c + 1] = spread <= 1e-10 * fmax(ma2, 1e-24) ? 0.f : (float)((mTa - mT * ma) / spread);
-    fit[3 * c + 2] = (float)ma;
-}
-"""
+""".replace("PLACES", str(_PLACES)).replace("FINER", str(_FINER)).replace("FINE", str(_FINE)).replace("BEGINS", _begins())
 
 
-
-_CHANGES = r"""
+_CHANGES = _COMMON + r"""
 constexpr int OFFERS=COUNT_OFFERS;
 extern "C" __global__ void changes(const float2* __restrict__ A, const float2* __restrict__ steps,
-    const long long* __restrict__ own, const int* __restrict__ rank,
-    const float2* __restrict__ Z, const float* __restrict__ var,
-    const float* __restrict__ q, const unsigned char* __restrict__ code, const long long* __restrict__ base,
-    const int* __restrict__ comp_row, const int* __restrict__ first,
-    const int* __restrict__ member, const float* __restrict__ decode, const float* __restrict__ fit,
-    const float* __restrict__ weight, float* __restrict__ out,
-    const int n_row, const int n, const int pieces, const float b2, const float root) {
+    const long long* __restrict__ own, const int* __restrict__ rank, const float4* __restrict__ patch,
+    const unsigned char* __restrict__ code, const float* __restrict__ decode, const float* __restrict__ curve, float* __restrict__ out,
+    const int N, const int n_row, const int pieces, const int n, const float b2) {
     const long long i=(long long)blockIdx.x*blockDim.x+threadIdx.x;
-    if (i>=n_row) return;
+    if (i>=N) return;
     const int r=rank[i];
     if (r<0) return;
-    const int c=comp_row ? comp_row[i] : 0;
-    if (c<0) return;
-    const unsigned char* at=code+base[i/256]+4*(i%256);
-    const float lo=decode[2*c], step=decode[2*c+1];
-    const float mean_T=fit[3*c], slope=fit[3*c+1]/root, mean=root*(fit[3*c+2]+sqrtf(sqrtf(b2)));
-    const int begin=first[c], count=first[c+1]-begin;
+    const unsigned char* const at=ranks_of(code,i,n);
     float2 B[OFFERS];
     float sum[OFFERS]={};
     #pragma unroll
@@ -129,70 +207,97 @@ extern "C" __global__ void changes(const float2* __restrict__ A, const float2* _
         const float2 d=steps[(long long)t*pieces+own[r]];
         B[t]=make_float2(__fadd_rn(A[r].x,d.x),__fadd_rn(A[r].y,d.y));
     }
-    for (int m=0;m<count;m+=4) {
+    for (int m=0;m<n;m+=4) {
         const unsigned cs=*(const unsigned*)(at+256LL*m);
         #pragma unroll 1
-        for (int j=0;j<4 && m+j<count;j++) {
-            const int l=member[begin+m+j];
-            const float ax=A[r].x-Z[l].x, ay=A[r].y-Z[l].y;
-            const float a=sqrtf(sqrtf(fmaxf(ax*ax+ay*ay+var[l],0.f)+b2));
-            const float T=lo+step*(float)((cs>>(8*j))&255u)-mean_T;
+        for (int j=0;j<4 && m+j<n;j++) {
+            const float4 z=patch[m+j];
+            const float ax=A[r].x-z.x, ay=A[r].y-z.y;
+            const float ea=ax*ax+ay*ay+z.z+b2;
+            const float T=decode[0]+decode[1]*(float)((cs>>(8*j))&255u), before=worth(curve,ea,sqrtf(sqrtf(ea)),T);
             #pragma unroll
             for(int t=0;t<OFFERS;t++) {
-                const float bx=B[t].x-Z[l].x, by=B[t].y-Z[l].y;
-                const float b=sqrtf(sqrtf(fmaxf(bx*bx+by*by+var[l],0.f)+b2));
-                sum[t]-=q[l]*(b-a)*(T-0.5f*slope*(a+b-2.f*mean));
+                const float bx=B[t].x-z.x, by=B[t].y-z.y;
+                const float eb=bx*bx+by*by+z.z+b2;
+                sum[t]-=z.w*(worth(curve,eb,sqrtf(sqrtf(eb)),T)-before);
             }
         }
     }
     #pragma unroll
-    for(int t=0;t<OFFERS;t++) out[(long long)t*n+r]+=(weight?weight[i]:1.f)*sum[t];
+    for(int t=0;t<OFFERS;t++) out[(long long)t*n_row+r]=sum[t];
 }
-"""
+""".replace("PLACES", str(_PLACES))
 
 
-def _code_blocks(row, size):
-    """Byte width of each consecutive 256-row CUDA block, padded to words."""
-    width = xp.zeros((len(row) + 255) // 256 * 256, device=row.device, dtype=xp.int32)
-    width[:len(row)] = xp.where(row >= 0, size[row.clamp_min(0).long()], 0)
-    return ((width.view(-1, 256).amax(1).long() + 3) // 4) * (256 * 4)
+def code_bytes(n, patches):
+    """Room for the ranks of n rows; patches without rows can only make it less."""
+    return (n + 255) // 256 * 256 * ((patches + 3) // 4 * 4)
 
 
-def code_bytes(levels, n, patches):
-    """Budget all encoded levels; patches of zero mass can only reduce it."""
-    needed = 0
-    for level in levels:
-        if not level["n_comp"]:
-            continue
-        row, patch = level["cp"], level["cl"]
-        if row is None:
-            needed += ((n + 255) // 256 * 256) * ((patches + 3) // 4 * 4)
-        else:
-            size = xp.bincount(patch[patch >= 0], minlength=int(level["n_comp"]))
-            needed += int(_code_blocks(row, size).sum())
-    return needed
+def _stand_ins(main, L: int, step: int = 1 << 22):
+    """Rows that stand for all, about _ROWS of them: every patch gives as many as any other, or all that it has. main: the patch of every row. Returns them, for how many rows each stands, and of every patch the rows
+    and how many of them are in the sample."""
+    N, dev, f64 = len(main), main.device, xp.float64
+    rows = xp.bincount(main.long(), minlength=L)
+    n = np.sort(rows.cpu().numpy()[rows.cpu().numpy() > 0]).astype(float)
+    most = (_ROWS - (n.cumsum() - n)) / np.arange(len(n), 0, -1)                          # from a patch, if all smaller ones give all rows
+    most = most[most <= n][0] if (most <= n).any() else np.inf
+    # of the multiples of 2^32 / golden ratio, modulo 2^32, those below a limit are spread evenly, whether the rows of a patch follow each other or not
+    limit = (most / rows.double().clamp_min(1.0)).clamp_max(1.0).mul(2.0**32).long()
+    sample = []
+    for a in range(0, N, step):
+        i = xp.arange(a, min(a + step, N), device=dev, dtype=xp.int64)
+        sample.append(i[(i * 2654435769 & 0xFFFFFFFF) < limit[main[a:a + step].long()]])
+    sample = xp.cat(sample)
+    of = main[sample].long()
+    told = xp.bincount(of, minlength=L)
+    return sample.int().contiguous(), (rows[of].double() / told[of].double()).float().contiguous(), rows.to(f64), told.to(f64)
 
 
 class PatchTargets:
-    """Standardised targets of every level of the global-order hierarchy, built once and reused in every epoch."""
+    """The ranks of the distances between rows and patches in the data, encoded once, and the force that brings those of the map into this order.
+
+    Let T be the rank of a pair in the data and a the root of its distance on the map. Of all motions that leave the distribution of the distances on the map as it is, the one that raises the covariance of T and a
+    fastest has no net flow at any distance. So the pull is a' (T - E[T | a]), E the mean rank of the pairs that are as far apart on the map. The data tell which pairs are near and which are far, not how
+    distances are spread: a straight line in the place of E pushes a near group off and holds the far end of a long one back, so that it folds and tears.
+
+    Among all pairs those inside of a body differ little, and what they say is lost next to the gaps between the bodies. So every row is compared once more, with the patches of its own body. The share of a patch in it is
+    what it weighs there more than among all, w_b - q_b (see `hang_together`): so every pair counts once, and a body that is all of the data adds nothing. Here every patch has ranks and a curve of its own: the rows of
+    a body are put in order around each of its patches, with no net flow at any distance from it, so that they neither crowd nor scatter there. a = (unit + d^2)^(1/4), unit the mean square of the distances around that
+    patch: what is near has no pull of its own. A body of the share s of all rows is smaller than the map by s^(1/2), and a' larger by s^(-1/4): this is taken back, so that both comparisons pull alike.
+
+    E is a curve through the means of bins of the distance, those of a sample of the rows, as many from every patch, so that a body of a few rows among a million is told as well. Where there are few pairs the straight line through all of them helps out, as one row would: rows far from all others are the only
+    pairs at their distance, and by these alone they were right where they are.
+    """
 
     @xp.no_grad()
-    def __init__(self, X, lm_idx, B_vals, L, w_iso, levels, D_init=None, alpha_pt=None, b2=1.0, block=1 << 22):
+    def __init__(self, X, lm_idx, B_vals, L, w_iso, together, added=None, alpha_pt=None, b2=1.0, block=1 << 22):
         from ._stream import Rows
         self.pool = X.pool if isinstance(X, Rows) else None
-        self.N, self.L, self.b2, self.root = len(X), int(L), float(b2), 1.0
+        self.N, self.L, self.b2 = len(X), int(L), float(b2)
         self.is_cuda = X.device.type == "cuda"
-        # The host loops over the selected component columns in cache-sized
+        # The host loops over the patches in cache-sized
         # tiles. The device uses its own launch-sized blocks.
         step = max(1, (block if self.is_cuda else min(block, 1 << 20)) // self.L)
-        self.sums = None if self.is_cuda else xp.empty((self.N, 4), device=X.device)
-        dist, q = self._input_distances(X, lm_idx, B_vals, float(w_iso), D_init, alpha_pt, step)
-        self.levels = [self._encode(dist, q, lv, step) for lv in levels if lv["n_comp"] > 0]
+        dist, q = self._input_distances(X, lm_idx, B_vals, float(w_iso), added, alpha_pt, step)
+        self.code, self.decode, self.member, self.q = self._encode(dist, q, step)
+        n, dev, f64 = len(self.member), X.device, xp.float64
+        self.main = lm_idx[:, 0].int().contiguous()
+        self.sample, self.each, rows, told = _stand_ins(self.main, self.L)
+        own = self.member.long()
+        q = self.q[own].double()
+        share = (together[:, own] - q[None]).clamp_min(0.0) * (q / together.diagonal()[own]).clamp_max(1.0).sqrt().sqrt()[None]
+        rows, noise = rows[:, None], (rows.square() / told.clamp_min(1.0))[:, None]
+        inside = (rows * share).sum(0).square() / (noise * share.square()).sum(0).clamp_min(1e-300)                           # so many rows, all alike, would tell a body as well as those of the sample
+        self.size = xp.cat([(rows.sum().square() / noise.sum()).reshape(1), inside])
+        self.share = (share if self.is_cuda else share.T).float().contiguous()                                              # a row for every patch that a row can have; on the CPU a column
+        self.goal, self.unit = xp.zeros((n, 256), device=dev), xp.ones(n, device=dev)
+        self.bins, self.curve = xp.zeros((1 + n) * _PLACES * 3, device=dev, dtype=f64), xp.zeros((1 + n, 4 * _PLACES), device=dev)
+        _run(_SRC, b"body_ranks", (self.code, self.main, self.share, self.goal), (self.N, n), (n + 3) // 4)
 
-    def rescaled(self, factor: float) -> None:
-        self.root *= factor ** 0.5
-
-    def _input_distances(self, X, lm_idx, B_vals, w_iso, D_init, alpha_pt, step):
+    def _input_distances(self, X, lm_idx, B_vals, w_iso, added, alpha_pt, step):
+        """Distances in the data from rows to the rows of a patch (root mean square), and how much of the rank there is in what is asked for. added: what sheets add to the squared distances between patches,
+        measured along them. A row has as much of it as its patches."""
         N, L, dev = self.N, self.L, X.device
         if self.is_cuda:
             from ._target_builder import input_moments
@@ -215,7 +320,7 @@ class PatchTargets:
                 return _distance(x, zc, z2, root=True)
             return xp.addmm(z2, x, zc.T, alpha=-2.0).add_(x.square().sum(1, keepdim=True)).clamp_min_(0.0).sqrt_()
 
-        if D_init is None or alpha_pt is None:
+        if added is None or alpha_pt is None:
             def dist(a):
                 x = X[a:a + step] - mu
                 return radius(x), 1.0 - w_iso
@@ -226,155 +331,111 @@ class PatchTargets:
         for a in range(0, N, step):
             i, b = idx[a:a + step], B[a:a + step]
             P.index_add_(0, (i[:, :, None] * L + i[:, None]).reshape(-1), (b[:, :, None] * b[:, None] / N).reshape(-1))
-        if _mm is None:
-            d2 = (D_init.double().square() @ (P.view(L, L) / qs[:, None]).T).contiguous()
-        else:
-            d2 = _mm(D_init.double().square(), (P.view(L, L) / qs[:, None]).contiguous()).contiguous()
+        share, added = (P.view(L, L) / qs[:, None]).contiguous(), added.double().contiguous()                     # of the patches in the rows of a patch
+        more = (added @ share.T).contiguous() if _mm is None else _mm(added, share).contiguous()
         a_patch = xp.zeros(L, device=dev, dtype=xp.float64).index_add_(0, idx.reshape(-1), (B / N * alpha_pt.double()[:, None]).reshape(-1)) / qs
 
         def dist(a):
             x = X[a:a + step] - mu
-            A = radius(x)
-            G = xp.zeros_like(A)
+            d2 = radius(x).square_()
             for s in range(idx.shape[1]):
-                G.add_((d2[idx[a:a + step, s]] * B[a:a + step, s:s + 1]).float())
+                d2.add_((more[idx[a:a + step, s]] * B[a:a + step, s:s + 1]).float())
             mix = (0.5 * (alpha_pt[a:a + step].double()[:, None] + a_patch[None])).float()
-            return A + mix * (G.clamp_min_(0.0).sqrt_() - A), (1.0 - w_iso) * (1.0 - mix)
+            return d2.clamp_min_(0.0).sqrt_(), (1.0 - w_iso) * (1.0 - mix)
         return dist, q
 
-    def _encode(self, dist, q, lv, step):
-        N, L, nc, dev, f64 = self.N, self.L, int(lv["n_comp"]), q.device, xp.float64
-        row = xp.zeros(N, device=dev, dtype=xp.int32) if lv["cp"] is None else lv["cp"]
-        patch = xp.zeros(L, device=dev, dtype=xp.int32) if lv["cl"] is None else lv["cl"]
-        patch = xp.where((q > 0.0) & (patch >= 0), patch, xp.full_like(patch, -2)).contiguous()
-        on = patch >= 0
-        qc = xp.zeros(nc, device=dev, dtype=f64).index_add_(0, patch[on].long(), q[on])
-        qn = xp.zeros(L, device=dev, dtype=f64)
-        qn[on] = q[on] / qc[patch[on].long()]
-        n_row = xp.bincount(row[row >= 0].long(), minlength=nc).double()
-        used = (n_row > 0) & (qc > 0)
+    def _encode(self, dist, q, step):
+        """The ranks in units of their spread, a byte for every pair: the bytes, the first of 256 even steps and their width, the patches that have rows, and their shares of all rows."""
+        N, L, dev, f64 = self.N, self.L, q.device, xp.float64
+        row, patch = xp.zeros(N, device=dev, dtype=xp.int32), xp.where(q > 0.0, 0, -2).int().contiguous()
+        q = xp.where(q > 0.0, q, xp.zeros_like(q)) / q[q > 0.0].sum()
+        if not self.is_cuda:
+            from ._targets_cpu import encode
+            return encode(dist, step, row, patch, q, xp.full((1,), float(N), dtype=f64), _BINS, _WARP)
 
-        if self.is_cuda:
-            from ._target_builder import pass_over
-            row, patch = row.int().contiguous(), patch.int().contiguous()
-            shared = dist, step, row, patch, qn.float().contiguous(), _BINS, _WARP
-            lo = xp.full((nc,), float("inf"), device=dev)
-            hi = xp.zeros(nc, device=dev)
-            pass_over(*shared, 0, lo=lo, hi=hi)
-            lo = xp.where(used, lo, xp.zeros_like(lo))
-            bounds = lo, _WARP / (hi - lo).clamp_min(1e-12)
-            H = xp.zeros(nc * _BINS, device=dev, dtype=f64)
-            m1, m2 = xp.zeros(nc, device=dev, dtype=f64), xp.zeros(nc, device=dev, dtype=f64)
-            pass_over(*shared, 1, bounds=bounds, hist=H, totals=(m1, m2))
-            n1 = n_row.clamp_min(1.0)
-            m1 /= n1
-            sd_root = (m2 / n1 - m1 * m1).clamp_min(0.0).sqrt()
-            H = H.view(nc, _BINS) / n1[:, None]
-            below = H.cumsum(1) - H
-            sd_rank = (H * ((below - 0.5) * (below - 0.5 + H) + H * H / 3.0)).sum(1).clamp_min(0.0).sqrt()
+        from ._target_builder import pass_over
+        shared = dist, step, row, patch, q.float().contiguous(), _BINS, _WARP
+        lo, hi = xp.full((1,), float("inf"), device=dev), xp.zeros(1, device=dev)
+        pass_over(*shared, 0, lo=lo, hi=hi)
+        bounds = lo, _WARP / (hi - lo).clamp_min(1e-12)
+        H = xp.zeros(_BINS, device=dev, dtype=f64)
+        m1, m2 = xp.zeros(1, device=dev, dtype=f64), xp.zeros(1, device=dev, dtype=f64)
+        pass_over(*shared, 1, bounds=bounds, hist=H, totals=(m1, m2))
+        m1 /= N
+        sd_root = (m2 / N - m1 * m1).clamp_min(0.0).sqrt()
+        H = H / N
+        below = H.cumsum(0) - H
+        sd_rank = (H * ((below - 0.5) * (below - 0.5 + H) + H * H / 3.0)).sum(0, keepdim=True).clamp_min(0.0).sqrt()
 
-            def inv(sd):
-                return xp.where(sd > 1e-9, 1.0 / sd.clamp_min(1e-9), xp.zeros_like(sd)).float()
-            i_root, i_rank, m1f, belowf, Hf = inv(sd_root), inv(sd_rank), m1.float(), below.float().view(-1), H.float().view(-1)
-            table = belowf, Hf, i_rank, i_root, m1f
-            t1, t2 = xp.zeros(nc, device=dev, dtype=f64), xp.zeros(nc, device=dev, dtype=f64)
-            t_lo, t_hi = xp.full((nc,), float("inf"), device=dev), xp.full((nc,), -float("inf"), device=dev)
-            pass_over(*shared, 2, bounds=bounds, table=table, totals=(t1, t2), lo=t_lo, hi=t_hi)
-            t_lo, t_hi = xp.where(used, t_lo, xp.zeros_like(t_lo)), xp.where(used, t_hi, xp.zeros_like(t_hi))
-            width = (t_hi - t_lo).clamp_min(1e-12) / 255.0
-            size = xp.bincount(patch[on], minlength=nc)
-            first = xp.zeros(nc + 1, device=dev, dtype=xp.int64)
-            first[1:] = size.cumsum(0)
-            member = on.nonzero().squeeze(1)
-            member = member[patch[member].argsort(stable=True)]
-            slot = xp.zeros(L, device=dev, dtype=xp.int64)
-            slot[member] = xp.arange(len(member), device=dev) - first[patch[member].long()]
-            per_block = _code_blocks(row, size)
-            base = per_block.cumsum(0) - per_block
-            count = int(per_block.sum())
-            code = xp.zeros(count, device=dev, dtype=xp.uint8) if self.pool is None else self.pool.host((count,), xp.uint8)
-            pass_over(*shared, 3, bounds=bounds, table=table, layout=(t_lo, width, slot, base, code))
-            t1 /= n1
-            i_T = inv((t2 / n1 - t1 * t1).clamp_min(0.0).sqrt()).double()
-            decode = xp.stack([(t_lo - t1) * i_T, width * i_T], 1).float().contiguous()
-            weight = None if lv["pt_w"] is None else lv["pt_w"].reshape(-1).contiguous()
-            return {"code": code, "base": base, "row": None if lv["cp"] is None else row, "first": first.to(xp.int32),
-                    "member": member.to(xp.int32), "q": qn.float().contiguous(), "decode": decode, "weight": weight,
-                    "n_row": n1, "nc": nc, "fit": xp.zeros((nc, 3), device=dev), "fresh": False}
+        def inv(sd):
+            return xp.where(sd > 1e-9, 1.0 / sd.clamp_min(1e-9), xp.zeros_like(sd)).float()
+        table = below.float(), H.float(), inv(sd_rank), inv(sd_root), m1.float()
+        t1, t2 = xp.zeros(1, device=dev, dtype=f64), xp.zeros(1, device=dev, dtype=f64)
+        t_lo, t_hi = xp.full((1,), float("inf"), device=dev), xp.full((1,), -float("inf"), device=dev)
+        pass_over(*shared, 2, bounds=bounds, table=table, totals=(t1, t2), lo=t_lo, hi=t_hi)
+        width = (t_hi - t_lo).clamp_min(1e-12) / 255.0
+        member = (patch == 0).nonzero().squeeze(1)
+        slot = xp.zeros(L, device=dev, dtype=xp.int64)
+        slot[member] = xp.arange(len(member), device=dev)
+        count = code_bytes(N, len(member))
+        base = xp.arange(0, count, 256 * ((len(member) + 3) // 4 * 4), device=dev, dtype=xp.int64)
+        code = xp.zeros(count, device=dev, dtype=xp.uint8) if self.pool is None else self.pool.host((count,), xp.uint8)
+        pass_over(*shared, 3, bounds=bounds, table=table, layout=(t_lo, width, slot, base, code))
+        t1 /= N
+        i_T = inv((t2 / N - t1 * t1).clamp_min(0.0).sqrt()).double()
+        return code, xp.cat([(t_lo - t1) * i_T, width * i_T]).float().contiguous(), member, q
 
-        from ._targets_cpu import encode
-        return encode(dist, step, row, patch, qn, n_row, used, lv["pt_w"], _BINS, _WARP)
+    def _patches(self, Z, var):
+        """The patches that have rows, four numbers each: their centres and variances on the map, and their shares of all rows."""
+        return xp.cat((Z, var[:, None], self.q[:, None].float()), 1)[self.member].float().contiguous()
 
     @xp.no_grad()
-    def __call__(self, Y: xp.Tensor, Z: xp.Tensor, var: xp.Tensor, out: xp.Tensor, *, slots=None) -> xp.Tensor:
-        for lv in self.levels:
-            if not lv["fresh"]:
-                # The first pass estimates the regression and discards
-                # the forces. Its accumulator still needs a defined value.
-                self._pass(lv, Y, Z, var, out.zero_())
-        out.zero_()
-        for lv in self.levels:
-            self._pass(lv, Y, Z, var, out, self.root, slots)
-        self.root = 1.0
-        return out
+    def measure(self, Y: xp.Tensor, Z: xp.Tensor, var: xp.Tensor, patch=None) -> None:
+        """Finds the curves of the present map: Y the rows, Z and var the centres and the variances of the patches."""
+        n, patch = len(self.member), self._patches(Z, var) if patch is None else patch
+        self.bins.zero_()
+        _run(_SRC, b"order_bins", (Y, patch, self.code, self.decode, self.main, self.share, self.goal, self.sample, self.each, self.unit, self.bins), (len(self.sample), n, self.b2), n)
+        _run(_SRC, b"order_curve", (self.bins, self.size, self.curve), (1 + n,), 1 + n, _PLACES)
 
-    @staticmethod
-    def _table(lv):
-        return tuple(lv[key] for key in ("q", "code", "base", "row", "first", "member", "decode", "fit", "weight"))
+    def __call__(self, Y: xp.Tensor, Z: xp.Tensor, var: xp.Tensor, out: xp.Tensor) -> xp.Tensor:
+        """Writes the pull on every row into out."""
+        patch = self._patches(Z, var)
+        self.measure(Y, Z, var, patch)
+        return self.pull(Y, Z, var, out, patch)
+
+    @xp.no_grad()
+    def pull(self, Y: xp.Tensor, Z: xp.Tensor, var: xp.Tensor, out: xp.Tensor, patch=None) -> xp.Tensor:
+        """The same by the curves measured last."""
+        patch = self._patches(Z, var) if patch is None else patch
+        _run(_SRC, b"patch_pull", (Y, patch, self.code, self.decode, self.curve, self.main, self.share, self.goal, self.unit, out), (self.N, len(self.member), self.b2), (self.N + 255) // 256)
+        return out
 
     @xp.no_grad()
     def change(self, A: xp.Tensor, B: xp.Tensor, row: xp.Tensor, Z: xp.Tensor, var: xp.Tensor) -> xp.Tensor:
+        """What the move of single rows from A to B costs among all pairs, by the curve measured last."""
         out = xp.zeros(len(row), device=A.device)
-        for lv in self.levels:
-            if not _launch_ex(_SRC, b"patch_change", (A, B, row, Z, var, *self._table(lv), out),
-                              (len(row), self.b2, self.root), (len(row) + 255) // 256, 256, fast_math=True):
-                raise RuntimeError("CUDA kernel launch failed")
+        _run(_SRC, b"patch_change", (A, B, row, self._patches(Z, var), self.code, self.decode, self.curve, out), (len(row), self.N, len(self.member), self.b2), (len(row) + 255) // 256)
         return out
 
     @xp.no_grad()
     def trials(self, A: xp.Tensor, steps: xp.Tensor, own: xp.Tensor, row: xp.Tensor, Z: xp.Tensor, var: xp.Tensor) -> xp.Tensor:
-        """One energy change for every (proposal, moving row), in proposal order."""
+        """The same for every (proposal, moving row), in proposal order."""
         offers, pieces = steps.shape[:2]
         out = xp.zeros((offers, len(row)), device=A.device)
         rank = xp.full((self.N,), -1, device=A.device, dtype=xp.int32)
         rank[row.long()] = xp.arange(len(row), dtype=xp.int32, device=A.device)
-        source = _CHANGES.replace("COUNT_OFFERS", str(offers))
-        for lv in self.levels:
-            args = A, steps, own, rank, Z, var, *self._table(lv), out
-            if not _launch_ex(source, b"changes", args,
-                              (self.N, len(row), pieces, self.b2, self.root), (self.N + 255) // 256, 256, fast_math=True):
-                if self.is_cuda:
-                    raise RuntimeError("CUDA kernel launch failed")
-                # A strided argument cannot enter the compiled batch. Form
-                # each translated position and evaluate the same energies.
-                for t in range(offers):
-                    out[t] = self.change(A, A + steps[t, own], row, Z, var)
-                break
+        args = A, steps, own, rank, self._patches(Z, var), self.code, self.decode, self.curve, out
+        if not _launch_ex(_CHANGES.replace("COUNT_OFFERS", str(offers)), b"changes", args,
+                          (self.N, len(row), pieces, len(self.member), self.b2), (self.N + 255) // 256, 256, fast_math=True):
+            if self.is_cuda:
+                raise RuntimeError("CUDA kernel launch failed")
+            # A strided argument cannot enter the compiled batch. Form
+            # each translated position and evaluate the same energies.
+            for t in range(offers):
+                out[t] = self.change(A, A + steps[t, own], row, Z, var)
         return out
 
-    def _pass(self, lv, Y, Z, var, out, root: float = 1.0, slots=None) -> None:
-        nc = lv["nc"]
-        if self.is_cuda:
-            whole = lv["row"] is None
-            parts = (self.N + 31) // 32 if whole else (((self.N + 255) // 256) + nc - 1) // nc
-            sums = xp.zeros((parts, nc, 4), device=Y.device, dtype=xp.float64)
-            patch = xp.cat((Z, var[:, None], lv["q"][:, None]), 1)[lv["member"]].float().contiguous()
-            table = tuple(lv[key] for key in ("code", "base", "row", "first", "decode", "fit", "weight"))
-            if not _launch_ex(_SRC, b"patch_pull", (Y, patch, *table, out, sums, slots), (self.N, self.b2, root, parts, nc),
-                              (self.N + 255) // 256, 256, fast_math=True):
-                raise RuntimeError("CUDA kernel launch failed")
-            total = sums.sum(0)
-            if not _launch_ex(_SRC, b"regress", (total, lv["n_row"], lv["fit"]), (nc,), (nc + 255) // 256, 256, fast_math=True):
-                raise RuntimeError("CUDA kernel launch failed")
-        else:
-            if not _launch_ex(_SRC, b"patch_pull", (Y, Z, var, *self._table(lv), out, self.sums), (self.N, self.b2, root),
-                              (self.N + 255) // 256, 256, fast_math=True):
-                raise RuntimeError("CUDA kernel launch failed")
-            total = xp.zeros((nc, 4), device=Y.device, dtype=xp.float64)
-            ok = nc > 512 or _launch_ex(_SRC, b"component_sums", (self.sums, lv["row"], total), (self.N, nc), (self.N + 255) // 256, 256, fast_math=True)
-            if nc > 512:
-                for a in range(0, self.N, 1 << 22):
-                    total.index_add_(0, lv["row"][a:a + (1 << 22)].clamp_min(0), self.sums[a:a + (1 << 22)].double())
-            if not (ok and _launch_ex(_SRC, b"regress", (total, lv["n_row"], lv["fit"]), (nc,), (nc + 255) // 256, 256, fast_math=True)):
-                raise RuntimeError("CUDA kernel launch failed")
-        lv["fresh"] = True
+
+def _run(source, name, tensors, scalars, blocks, threads=256):
+    if not _launch_ex(source, name, tensors, scalars, blocks, threads, fast_math=True):
+        raise RuntimeError("CUDA kernel launch failed")

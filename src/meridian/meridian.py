@@ -176,6 +176,14 @@ def _normal_rows(source, metric, mean, scale, device, pages):
     """Materialize the normalized rows in source order, in bounded tiles."""
     from ._stream import Rows
     n, d = source.shape
+    if _is_sparse(source) and int(n) * int(d) * 4 >= 256 * 1024 * 1024:
+        mib = int(n) * int(d) * 4 / (1024.0 * 1024.0)
+        warnings.warn(
+            f"Materializing a sparse ({n}, {d}) matrix as dense float32 (~{mib:.0f} MiB); "
+            "for large single-cell count matrices, pass PCA or reduced features (e.g. use_rep='X_pca').",
+            UserWarning,
+            stacklevel=3,
+        )
     rows = xp.empty((n, d), device=device, dtype=xp.float32) if pages is None else Rows(pages, (n, d))
     step = max(256, (1 << 26) // max(d * 8, 1))
     for a in range(0, n, step):
@@ -189,6 +197,7 @@ def _normal_rows(source, metric, mean, scale, device, pages):
 def _all_rows_memory(N: int, D: int, k: int, n_patch: int, grid_size: int | None = None) -> int:
     """GPU memory, in bytes, that a fit over all rows takes at its peak (accounts for G=4096 refinement & explicit grid_size)."""
     from ._far_links import level_sizes
+    from ._order import memory
     from ._repulsion_cuda import _MAX_MESH, finest_mesh
     levels, s = level_sizes(N, k)
     near, far = 40 * k, 9 * levels * s                                                          # bytes per row: the closed neighbour graph, and the far links both ways
@@ -197,7 +206,7 @@ def _all_rows_memory(N: int, D: int, k: int, n_patch: int, grid_size: int | None
     g_peak = max(finest_mesh(N), _MAX_MESH if N >= 500_000 else finest_mesh(N))
     if grid_size is not None:
         g_peak = max(g_peak, int(grid_size))
-    return int(max(N * building + 1.05e9 + 60 * n_patch**2, N * mapping + 1.8e9 * (g_peak / 4096) ** 2 + 0.3e9))
+    return int(max(N * building + 1.05e9 + 60 * n_patch**2, N * mapping + 1.8e9 * (g_peak / 4096) ** 2 + 0.3e9, N * memory(D, k) + 0.3e9))
 
 
 def free_memory(
@@ -1041,9 +1050,11 @@ class MERIDIAN:
 
     @xp.entry
     def fit(self, X) -> "MERIDIAN":
-        from ._pbx import is_pbx_source, load_pbx
+        from ._pbx import is_pbx_source, load_pbx_with_provenance
+        self._pbx_latent_fingerprint_ = None
         if is_pbx_source(X):
-            X = load_pbx(X)
+            X, _pbx_prov = load_pbx_with_provenance(X)
+            self._pbx_latent_fingerprint_ = _pbx_prov["latent_fingerprint"]
         metric = validate_metric(getattr(self, "metric", "euclidean"))
         self.fit_backend_ = "native" if xp.native() else ("native" if self._every_row_device().type == "cuda" else "cpu")
         self.fit_route_ = {"rows": "all", "reason": None}
@@ -1060,7 +1071,7 @@ class MERIDIAN:
                 raise ValueError(f"Expected 2D array (N, D), got shape {X.shape}")
         _validate_real_dtype(X, "X")
         if X.shape[1] == 0:
-            return self._fit_empty_latent(X.shape[0])
+            raise ValueError("Input must have at least 1 feature (got 0).")
         if X.shape[0] < 4:
             raise ValueError(f"MERIDIAN requires at least 4 samples, got N={X.shape[0]}")
         return self._fit_rows(_materialize_backed(X) if is_backed and X.shape[0] > self.atlas_size else X)
@@ -1111,6 +1122,12 @@ class MERIDIAN:
 
         if self.n_components != 2 or getattr(self, "compression", 0.0) != 0.0 or self.core or 4 * self.n_neighbors > 256:
             return "only for 2-D maps with at most 64 neighbours, without compression and core"
+        if abs(float(self.early_exag) - 12.0) > 1e-12:
+            warnings.warn(
+                "`early_exag` is unused by the default 2-D all-rows layout; it applies only to 3-D/n-D or landmark layouts.",
+                UserWarning,
+                stacklevel=4,
+            )
         dev, N, D = self._every_row_device(), int(X.shape[0]), int(X.shape[1])
         if dev != get_device(self.device_str):
             warnings.warn('The CUDA driver is unavailable; fitting on the CPU instead.', RuntimeWarning, stacklevel=4)
@@ -1484,6 +1501,7 @@ class MERIDIAN:
             d_z0 = None
             alpha_pt = None
             charts = ()
+            stretch = added = None
             if self.use_geodesic and out_dim == 2:
                 # The smallest fragment of a patch that counts is 4 rows; of more than 200,000 rows, the same share.
                 fragments = dict(min_fragment=max(4, math.ceil(N / 50_000)), on_device=True) if all_rows else {}
@@ -1499,10 +1517,16 @@ class MERIDIAN:
                         macro_centroids = sp_c
                         macro_assign = sp_a
                         M_macro = int(macro_centroids.shape[0])
-                        lm_idx, B_vals, lm_mass = build_soft_barycenter_weights(
-                            X_t, macro_centroids, k_soft=4, mass_pt=mass_pt_t,
-                        )
                         self._macro_assign_ref = macro_assign.detach().cpu()
+                    if all_rows:
+                        straight = xp.cdist(macro_centroids.double(), macro_centroids.double()).to(D_macro.dtype).double()     # rounded as D_macro is: no sheet, nothing added
+                        added = xp.nan_to_num(D_macro.double().square() - straight.square(), nan=0.0, posinf=0.0)
+                        straight = straight.fill_diagonal_(1.0).clamp_min(1e-30)
+                        stretch = xp.nan_to_num(D_macro.double() / straight, posinf=1e6).clamp_(1.0, 1e6).fill_diagonal_(1.0)
+                    if all_rows or sp_c is not None and sp_a is not None:
+                        lm_idx, B_vals, lm_mass = build_soft_barycenter_weights(
+                            X_t, macro_centroids, k_soft=4, mass_pt=mass_pt_t, stretch=stretch,
+                        )
                     alpha_pt = (B_vals * xp.migrate(geo_diag["alpha_patch"]).to(dev)[lm_idx]).sum(dim=1)
             else:
                 with xp.no_grad():
@@ -1515,10 +1539,7 @@ class MERIDIAN:
                 geo_diag = {"alpha_geo": 0.0, "components": []}
             if all_rows:
                 from ._far_links import FarLinks
-                knn_idx_loc = stretch = None
-                if alpha_geo > 0.0:
-                    straight = xp.cdist(macro_centroids.double(), macro_centroids.double()).fill_diagonal_(1.0).clamp_min(1e-30)
-                    stretch = xp.nan_to_num(D_macro.double() / straight, posinf=1e6).clamp_(1.0, 1e6).fill_diagonal_(1.0)
+                knn_idx_loc = None
                 if links is None or stretch is not None:
                     if pages is not None and links is not None and links.levels:
                         pages.drop(links.to)
@@ -1610,8 +1631,14 @@ class MERIDIAN:
             )
 
         if all_rows and start is None:
-            from ._allrows import stress_layout
-            Z0 = stress_layout(D_scaffold, lm_mass, Z0, charts if comp == 0.0 else ())
+            from ._allrows import ranked_distances, stress_layout
+            sheets = geo_diag.get("alpha_patch")
+            if sheets is None:
+                part = high_dim
+            else:
+                sheets = xp.migrate(sheets).to(dev).double()
+                part = (1.0 - w_2d) * (1.0 - 0.5 * (sheets[:, None] + sheets[None]))
+            Z0 = stress_layout(ranked_distances(D_scaffold, lm_mass, part), lm_mass, Z0, charts if comp == 0.0 else ())
         with xp.no_grad():
             if start is not None:
                 Y = xp.as_tensor(start, device=dev, dtype=xp.float32)[row_of if first is None else first[row_of]]
@@ -1641,9 +1668,9 @@ class MERIDIAN:
 
             pop_state = None
             if all_rows:
-                from ._allrows import linked_reach, typical_group
-                from ._population import spectral_component_partition
-                between = graph.patch_weights(lm_idx[:, 0], M_macro, keep=True)
+                from ._allrows import linked_reach
+                from ._bodies import hang_together, links_between, typical_body
+                between = links_between(graph.patch_weights(lm_idx[:, 0], M_macro, keep=True), N)
                 if is_cuda:
                     del knn_idx
                 else:
@@ -1657,11 +1684,11 @@ class MERIDIAN:
                     if links.levels:
                         links._reverse()
                         links.compact()
-                levels = spectral_component_partition(None, None, None, lm_idx, N, M_macro, k_knn=k_eff, out_dim=out_dim, patch_w=between)
+                together = hang_together(between, lm_mass)
                 # A group is torn under a kernel wider than itself: the first kernel stays one level of links, a factor 4, below the typical one. The patches of a
                 # finished map keep their arrangement.
                 patch = lm_idx[:, 0].long()
-                widest = min(N / M_macro if start is not None else linked_reach(between, patch, Z0), 0.25 * typical_group(levels, patch, M_macro))
+                widest = min(N / M_macro if start is not None else linked_reach(between, patch, Z0), 0.25 * typical_body(together, lm_mass, patch))
                 del patch
             if use_global:
                 D_macro_fit = D_macro
@@ -1669,14 +1696,14 @@ class MERIDIAN:
                 if all_rows:
                     from ._targets_cuda import PatchTargets, code_bytes
                     if is_cuda:
-                        required = code_bytes(levels, N, M_macro)
+                        required = code_bytes(N, M_macro)
                         if pages is None:
                             self._check_target_memory(required, dev, N, X_t)
                         else:
                             pages.check_pending(graph, links, required)
                     pop_state = PatchTargets(
-                        X_t, lm_idx, B_vals, M_macro, float(w_2d), levels,
-                        D_init=(D_init if alpha_pt is not None else None), alpha_pt=alpha_pt,
+                        X_t, lm_idx, B_vals, M_macro, float(w_2d), together,
+                        added=added, alpha_pt=alpha_pt,
                     )
                 elif X_t is not None and comp == 0.0 and M_macro >= 4:
                     from ._population import build_population_state
@@ -1771,27 +1798,28 @@ class MERIDIAN:
                             B_tgt.reshape(-1)[idx_f] = comb_f
                         B_tgt = B_tgt.contiguous()
 
-                _ps = (lambda t: t.sum()) if is_cuda else __import__("meridian._host.ops", fromlist=["det_sum"]).det_sum
-                m_w = lm_mass / _ps(lm_mass).clamp_min(1e-12)
-                W_p = (m_w.unsqueeze(1) * m_w.unsqueeze(0)) * (1.0 - xp.eye(M_macro, device=dev, dtype=xp.float32)) * finite_macro.to(xp.float32)
-                w_p_sum = _ps(W_p)
-                has_patch = bool((w_p_sum > 1e-12).item()) and M_macro >= 4
-                if has_patch:
-                    W_p = W_p / w_p_sum
-                    D_p_safe = xp.where(finite_macro, D_macro_fit, xp.zeros_like(D_macro_fit))
-                    Bp_lin = xp.sqrt(D_p_safe + 1e-6)
-                    Bp_log = xp.log1p(xp.sqrt(D_p_safe / max(med_d_macro_fit, 1e-6) + 1e-6))
-                    mu_l = _ps(W_p * Bp_lin); sig_l = xp.sqrt(_ps(W_p * (Bp_lin - mu_l).square()) + 1e-12)
-                    mu_g = _ps(W_p * Bp_log); sig_g = xp.sqrt(_ps(W_p * (Bp_log - mu_g).square()) + 1e-12)
-                    Bp_comb = (1.0 - high_dim) * ((Bp_lin - mu_l) / sig_l) + high_dim * ((Bp_log - mu_g) / sig_g)
-                    mu_bp = _ps(W_p * Bp_comb)
-                    sig_bp = xp.sqrt(_ps(W_p * (Bp_comb - mu_bp).square()) + 1e-12)
-                    Bp_mat = (Bp_comb - mu_bp) / sig_bp
-                    inv_m_norm = (1.0 / lm_mass.clamp_min(1.0)).unsqueeze(1)
-                    if comp > 0.0:
-                        target_comp = macro_target(D_macro, lm_mass, blend=high_dim, exponent=1.0 - comp, n_components=out_dim)
-                        W_comp = (m_tilde.unsqueeze(1) * m_tilde.unsqueeze(0)) * finite_macro.to(xp.float32)
-                        W_comp.fill_diagonal_(0.0)
+                if not all_rows:                                                                  # the terms among patches belong to fits on landmarks
+                    _ps = (lambda t: t.sum()) if is_cuda else __import__("meridian._host.ops", fromlist=["det_sum"]).det_sum
+                    m_w = lm_mass / _ps(lm_mass).clamp_min(1e-12)
+                    W_p = (m_w.unsqueeze(1) * m_w.unsqueeze(0)) * (1.0 - xp.eye(M_macro, device=dev, dtype=xp.float32)) * finite_macro.to(xp.float32)
+                    w_p_sum = _ps(W_p)
+                    has_patch = bool((w_p_sum > 1e-12).item()) and M_macro >= 4
+                    if has_patch:
+                        W_p = W_p / w_p_sum
+                        D_p_safe = xp.where(finite_macro, D_macro_fit, xp.zeros_like(D_macro_fit))
+                        Bp_lin = xp.sqrt(D_p_safe + 1e-6)
+                        Bp_log = xp.log1p(xp.sqrt(D_p_safe / max(med_d_macro_fit, 1e-6) + 1e-6))
+                        mu_l = _ps(W_p * Bp_lin); sig_l = xp.sqrt(_ps(W_p * (Bp_lin - mu_l).square()) + 1e-12)
+                        mu_g = _ps(W_p * Bp_log); sig_g = xp.sqrt(_ps(W_p * (Bp_log - mu_g).square()) + 1e-12)
+                        Bp_comb = (1.0 - high_dim) * ((Bp_lin - mu_l) / sig_l) + high_dim * ((Bp_log - mu_g) / sig_g)
+                        mu_bp = _ps(W_p * Bp_comb)
+                        sig_bp = xp.sqrt(_ps(W_p * (Bp_comb - mu_bp).square()) + 1e-12)
+                        Bp_mat = (Bp_comb - mu_bp) / sig_bp
+                        inv_m_norm = (1.0 / lm_mass.clamp_min(1.0)).unsqueeze(1)
+                        if comp > 0.0:
+                            target_comp = macro_target(D_macro, lm_mass, blend=high_dim, exponent=1.0 - comp, n_components=out_dim)
+                            W_comp = (m_tilde.unsqueeze(1) * m_tilde.unsqueeze(0)) * finite_macro.to(xp.float32)
+                            W_comp.fill_diagonal_(0.0)
 
             # 6. Unified Phase-A + dimensionless self-stopping Phase-B optimization
             n_total = max(int(self.n_epochs), 1)
@@ -1799,12 +1827,12 @@ class MERIDIAN:
             ramp_steps = min(50.0, max(5.0, 0.15 * max(1, n_total - n_early)))
             if all_rows:
                 from ._allrows import optimize_all_rows
-                from ._ranks import ascend, kept_ranks
+                from ._order import descend
+                from ._ranks import kept_ranks
                 known = graph.k
                 ranks = kept_ranks(k_eff, known)[0]
                 how = dict(
-                    widest=widest, between=between, lm_idx=lm_idx.int() if is_cuda else lm_idx, B_vals=B_vals, lm_mass=lm_mass, targets=pop_state,
-                    patch_terms=(W_p, Bp_mat, inv_m_norm) if has_patch else None,
+                    widest=widest, between=between, together=together, apart=D_sc_base, lm_idx=lm_idx.int() if is_cuda else lm_idx, B_vals=B_vals, lm_mass=lm_mass, targets=pop_state,
                     gamma=float(self.gamma_macro), n_epochs=n_total, seed=int(self.seed), grid_size=self.grid_size, length=n_epochs,
                 )
                 lm_idx = how["lm_idx"]
@@ -1818,11 +1846,11 @@ class MERIDIAN:
                     Y = pages.solve(optimize_all_rows)(Y, graph, links, **how)
                     near = graph.idx
                     del how, graph, links
-                    Y = ascend(Y, near, k_eff, known, n_total if n_epochs is None else n_epochs, pages)
+                    Y = descend(Y, X_t, near, k_eff, known, n_total if n_epochs is None else n_epochs, pages)
                     del near
                     pages.finish(X_t.source)
                 elif is_cuda:
-                    from ._affine import AffineRows, materialize
+                    from ._affine import AffineRows, materialize, on_device
                     from ._edge_storage import compress, rank_columns
                     from ._screen import supported
                     if (xp.native() and self._n_probe_eff == len(ivf_centroids)
@@ -1859,12 +1887,12 @@ class MERIDIAN:
                         Y = optimize_all_rows(Y, graph, links, **how)
                         near = rank_columns(graph, ranks)
                         del how, graph, links
-                        Y = ascend(Y, near, k_eff, known, n_total if n_epochs is None else n_epochs)
                         reference = xp.from_numpy(ready.result()) if rebuild else saved
+                        Y = descend(Y, on_device(reference, dev), near, k_eff, known, n_total if n_epochs is None else n_epochs)
                     del ready, near, saved
                 else:
-                    # Dense source rows are already resident. Materialize
-                    # their normalized copy after the forces, using the same
+                    # Dense source rows are already resident. Materialize their
+                    # normalized copy for the last phase, after the forces, using the same
                     # source-order tiles (including the same FP reductions).
                     # Do not make another pass over a backed or sparse source.
                     rebuild = not is_sp and not is_backed_x
@@ -1878,14 +1906,13 @@ class MERIDIAN:
                     if mask is not None:
                         near.bitwise_and_(mask)
                     del knn_idx
-                    Y = ascend(Y, near, k_eff, known, n_total if n_epochs is None else n_epochs)
-                    del near
                     if rebuild:
                         in_order = (xp.as_tensor(X_src, dtype=xp.float32) if start is not None
                                     else _normal_rows(X_src, metric, x_mean, x_scale, dev, None))
                         aside[0] = in_order[row_of if first is None else first[row_of]]
                         del in_order
-                    del first
+                    Y = descend(Y, aside[0], near, k_eff, known, n_total if n_epochs is None else n_epochs)
+                    del near, first
             else:
                 Y = _run_optimization(
                     Y=Y, N=N, out_dim=out_dim, dev=dev,
@@ -2164,9 +2191,10 @@ class MERIDIAN:
         """Zero-drift online local-mode projection, calibrated novelty, and distortion diagnostics."""
         if n_newton < 0 or chunk_size < 1:
             raise ValueError("Expected nonnegative n_newton and positive chunk_size")
-        from ._pbx import is_pbx_source, load_pbx
+        from ._pbx import check_pbx_latent_compatibility, is_pbx_source, load_pbx_with_provenance
         if is_pbx_source(X_new):
-            X_new = load_pbx(X_new)
+            X_new, _pbx_prov = load_pbx_with_provenance(X_new)
+            check_pbx_latent_compatibility(self, _pbx_prov["latent_fingerprint"], op="transform")
         metric = getattr(self, "metric", "euclidean")
         n_q_est = int(X_new.shape[0]) if hasattr(X_new, "shape") and len(X_new.shape) >= 1 else 0
         dev = self._query_device(n_queries=n_q_est)
@@ -2342,9 +2370,10 @@ class MERIDIAN:
         A model that keeps every row as its reference keeps the new ones, too. With ``atlas_size``, it keeps no more than
         that many landmarks after the update.
         """
-        from ._pbx import is_pbx_source, load_pbx
+        from ._pbx import check_pbx_latent_compatibility, is_pbx_source, load_pbx_with_provenance
         if is_pbx_source(X_new):
-            X_new = load_pbx(X_new)
+            X_new, _pbx_prov = load_pbx_with_provenance(X_new)
+            check_pbx_latent_compatibility(self, _pbx_prov["latent_fingerprint"], op="partial_fit")
         if not getattr(self, "has_latent_structure_", True):
             from scipy import sparse as _sp
             shp = X_new.shape if _sp.issparse(X_new) else np.asarray(X_new).shape

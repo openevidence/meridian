@@ -51,7 +51,7 @@ def test_linked_1d_rings_and_tall_swiss_roll_geodesic():
 
 
 def test_empty_zero_feature_latent_dense_and_sparse(tmp_path):
-    """Downstream (N, 0) no-structure latents return empty (N, 0) with warning and no invented layout."""
+    """Zero-feature (N, 0) inputs fail closed with a clear ValueError on dense and sparse matrices."""
     from scipy import sparse
 
     for label, X in (
@@ -60,43 +60,12 @@ def test_empty_zero_feature_latent_dense_and_sparse(tmp_path):
         ("small", np.empty((2, 0), dtype=np.float32)),
     ):
         m = MERIDIAN(device="cpu", seed=0)
-        with pytest.warns(UserWarning, match="zero features"):
-            Y = m.fit_transform(X)
-        assert Y.shape == (X.shape[0], 0) and Y.dtype == np.float32, label
-        assert m.embedding_.shape == (X.shape[0], 0)
-        assert m.has_latent_structure_ is False
-        assert m.alpha_geo_ == 0.0
+        with pytest.raises(ValueError, match="at least 1 feature"):
+            m.fit_transform(X)
 
-        Xq = sparse.csr_matrix((15, 0), dtype=np.float32) if label == "sparse" else np.empty((15, 0), dtype=np.float32)
-        with pytest.warns(UserWarning, match="empty"):
-            Yq = m.transform(Xq)
-        assert Yq.shape == (15, 0) and Yq.dtype == np.float32
-
-        with pytest.warns(UserWarning, match="empty"):
-            diag = m.transform_with_diagnostics(Xq, compute_ift=False, return_diagnostics=True)
-        assert diag["Y"].shape == (15, 0)
-        assert diag["novelty"].shape == (15,) and np.isnan(diag["novelty"]).all()
-        assert diag["in_dist_support"].shape == (15,) and not diag["in_dist_support"].any()
-
-        with pytest.raises(ValueError, match="Expected 0 features"):
-            m.transform(np.zeros((5, 2), dtype=np.float32))
-
-        with pytest.warns(UserWarning, match="zero features"):
-            m.partial_fit(Xq)
-        assert m.embedding_.shape == (X.shape[0] + 15, 0)
-        assert m.has_latent_structure_ is False
-
-    p = tmp_path / "empty.pkl"
-    m0 = MERIDIAN(device="cpu", seed=0)
-    with pytest.warns(UserWarning):
-        m0.fit(np.empty((12, 0), dtype=np.float32))
-    m0.save(str(p))
-    m1 = MERIDIAN.load(str(p))
-    assert m1.has_latent_structure_ is False and m1.embedding_.shape == (12, 0)
-
-    mf = MERIDIAN(device="cpu", seed=0, n_epochs=20).fit(np.random.default_rng(0).standard_normal((20, 4)).astype(np.float32))
+    # Normal non-empty inputs set has_latent_structure_ = True
+    mf = MERIDIAN(device="cpu", seed=0, n_epochs=60).fit(np.random.default_rng(0).normal(size=(80, 10)).astype(np.float32))
     assert mf.has_latent_structure_ is True
-
 
 def test_joint_partial_fit_on_unrolling_tall_roll():
     """Joint partial_fit(freeze_reference=False) adopts split patches on unrolling sheets without crashing."""

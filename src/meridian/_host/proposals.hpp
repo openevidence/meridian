@@ -1,5 +1,5 @@
-// Competing rigid moves reuse the same source coordinates, component
-// memberships, patch table and lottery. A worker owns all candidates
+// Competing rigid moves reuse the same source coordinates, patch table
+// and lottery. A worker owns all candidates
 // of a source panel or piece, so there are no atomic reductions.
 #pragma once
 #include "order.hpp"
@@ -13,10 +13,10 @@ struct Trial {
     const I *piece;
     const int *request;
     float *change;
-    float b2,root;
+    float b2;
     Trial(const Call& a):n(a.n(1)),rows(a.n(0)),components(a.n(2)),tries(a[1].rows()),
         origin(a[0].xy(n)),shift(reinterpret_cast<const XY*>(a[1].read<float>(I(components)*tries*2))),piece(a[2].read<I>(n)),
-        request(a[3].read<int>(rows)),change(a[15].dest<float>(tries,n)),b2(a.f(3)),root(a.f(4)) {}
+        request(a[3].read<int>(rows)),change(a[8].dest<float>(tries,n)),b2(a.f(4)) {}
 };
 
 template<int lanes>
@@ -24,10 +24,8 @@ MERIDIAN_MULTIVERSION static void joint(const Table& t,const Trial& moves,int be
     constexpr int width=Batch::width;
     int slot[width],request[width];
     alignas(64) float x[width],y[width],px[lanes][width],py[lanes][width],sum[lanes][width];
-    for(int start=begin;start<end;){
-        int c=t.row[start],stride=int(t.base[start]&255)+1;
-        int i=start;start+=stride;
-        if(c<0)continue;
+    for(int i=begin;i<end;i+=width){
+        const int stride=t.panel(i);
         int count=0;
         for(int s=0;s<stride;s++) {
             int j=moves.request[i+s];
@@ -41,27 +39,25 @@ MERIDIAN_MULTIVERSION static void joint(const Table& t,const Trial& moves,int be
             }
         }
         if(!count)continue;
-        auto fit=t.fit+I(c)*3;
-        float low=t.decode[I(c)*2]-fit[0],step=t.decode[I(c)*2+1];
-        float slope=fit[1]/moves.root,mean=(fit[2]+std::sqrt(std::sqrt(moves.b2)))*moves.root;
-        auto code=t.code+(t.base[i]>>8);
-        for(int p=t.first[c];p<t.first[c+1];p++,code+=stride){
-            int j=t.member[p];auto center=t.z[j];float var=t.var[j],mass=t.q[j];
+        const float low=t.low,step=t.step,*curve=t.curve;
+        auto code=t.ranks(i);
+        for(int p=0;p<t.n;p++,code+=stride){
+            const float *z=t.patch+4*p,var=z[2],mass=z[3];
             #pragma omp simd
             for(int r=0;r<count;r++) {
-                float dx=x[r]-center.x,dy=y[r]-center.y;
-                float a=std::sqrt(std::sqrt(max(dx*dx+dy*dy+var,0.f)+moves.b2));
-                float goal=low+step*float(code[slot[r]]);
+                float dx=x[r]-z[0],dy=y[r]-z[1];
+                float ea=dx*dx+dy*dy+var+moves.b2;
+                float goal=low+step*float(code[slot[r]]),before=worth(curve,ea,std::sqrt(std::sqrt(ea)),goal);
                 #pragma GCC unroll 4
                 for(int l=0;l<lanes;l++) {
-                    float du=px[l][r]-center.x,dv=py[l][r]-center.y;
-                    float b=std::sqrt(std::sqrt(max(du*du+dv*dv+var,0.f)+moves.b2));
-                    sum[l][r]-=mass*(b-a)*(goal-.5f*slope*(a+b-2.f*mean));
+                    float du=px[l][r]-z[0],dv=py[l][r]-z[1];
+                    float eb=du*du+dv*dv+var+moves.b2;
+                    sum[l][r]-=mass*(worth(curve,eb,std::sqrt(std::sqrt(eb)),goal)-before);
                 }
             }
         }
         for(int l=0;l<lanes;l++)for(int r=0;r<count;r++){
-            moves.change[I(offset+l)*moves.n+request[r]]+=t.weight[i+slot[r]]*sum[l][r];
+            moves.change[I(offset+l)*moves.n+request[r]]=sum[l][r];
         }
     }
 }
@@ -72,23 +68,21 @@ namespace wide {
 using namespace packet;
 using order::wide::codes;
 using order::wide::width;
-inline V radius(V dx,V dy,V v,V b2) {
-    return _mm512_sqrt_ps(_mm512_sqrt_ps(_mm512_max_ps(V{},dx*dx+dy*dy+v)+b2));
-}
+using order::wide::Worth;
+inline V squares(V dx,V dy,V v,V b2) { return dx*dx+dy*dy+v+b2; }
+inline V root(V e) { return _mm512_sqrt_ps(_mm512_sqrt_ps(e)); }
 // A point moves in all proposals for its piece. Pack only requested
 // slots, then reuse its old radius and decoded target for every trial.
 template<int lanes>
 __attribute__((noinline)) static void joint(const Table& t,const Trial& m,int begin,int end,int offset) {
-    for(int at=begin;at<end;) {
-        int i=at,c=t.row[i],stride=int(t.base[i]&255)+1;
-        at+=stride;
-        if(c<0) continue;
+    for(int i=begin;i<end;i+=Batch::width) {
+        const int stride=t.panel(i);
         int slot[Batch::width],count=0;
         for(int l=0;l<stride;l++) if(m.request[i+l]>=0) slot[count++]=l;
         if(!count) continue;
-        auto fit=t.fit+I(c)*3;auto base=t.code+(t.base[i]>>8);
-        V low=val(t.decode[I(c)*2]-fit[0]),step=val(t.decode[I(c)*2+1]);
-        V slope=val(.5f*(fit[1]/m.root)),twice=val(2.f*((fit[2]+std::sqrt(std::sqrt(m.b2)))*m.root));
+        auto base=t.ranks(i);
+        const V low=val(t.low),step=val(t.step);
+        const Worth worth(t.curve);
         for(int b=0;b<count;b+=width) {
             V x{},y{},u[lanes]{},v[lanes]{},sum[lanes]{};
             int size=min(count-b,width);
@@ -107,11 +101,11 @@ __attribute__((noinline)) static void joint(const Table& t,const Trial& m,int be
             // the last complete word, never from the next panel.
             Id word=_mm512_min_epi32(which,_mm512_set1_epi32(max(0,stride-4)));
             Id shift=_mm512_slli_epi32(_mm512_sub_epi32(which,word),3);
-            for(int p=t.first[c];p<t.first[c+1];p++) {
-                auto code=base+I(p-t.first[c])*stride;
-                int j=t.member[p];
-                V cx=val(t.z[j].x),cy=val(t.z[j].y),var=val(t.var[j]),w=val(t.q[j]);
-                V before=radius(x-cx,y-cy,var,val(m.b2));
+            for(int p=0;p<t.n;p++) {
+                auto code=base+I(p)*stride;
+                const float* z=t.patch+4*p;
+                V cx=val(z[0]),cy=val(z[1]),var=val(z[2]),w=val(z[3]);
+                V near=squares(x-cx,y-cy,var,val(m.b2));
                 V col;
                 if(contiguous) col=codes(code+slot[b],valid);
                 else if(stride>=4) {
@@ -119,16 +113,16 @@ __attribute__((noinline)) static void joint(const Table& t,const Trial& m,int be
                     auto bytes=_mm512_and_si512(_mm512_srlv_epi32(raw,shift),_mm512_set1_epi32(255));
                     col=_mm512_cvtepi32_ps(bytes);
                 } else col=_mm512_permutexvar_ps(which,codes(code,prefix(stride)));
-                V target=low+step*col;
+                V target=low+step*col,before=worth(near,root(near),target);
                 #pragma GCC unroll 4
                 for(int trial=0;trial<lanes;trial++) {
-                    V after=radius(u[trial]-cx,v[trial]-cy,var,val(m.b2));
-                    sum[trial]-=w*(after-before)*(target-slope*(before+after-twice));
+                    V there=squares(u[trial]-cx,v[trial]-cy,var,val(m.b2));
+                    sum[trial]-=w*(worth(there,root(there),target)-before);
                 }
             }
             for(int trial=0;trial<lanes;trial++) for(int l=0;l<size;l++) {
                 int r=i+slot[b+l];
-                m.change[I(offset+trial)*m.n+m.request[r]]+=t.weight[r]*sum[trial][l];
+                m.change[I(offset+trial)*m.n+m.request[r]]=sum[trial][l];
             }
         }
     }
@@ -138,8 +132,8 @@ __attribute__((noinline)) static void joint(const Table& t,const Trial& m,int be
 #endif
 
 static void changes(const Call& a){
-    Trial moves(a);Table patch(a,4);
-    require(a[9].rows()==moves.rows && a[1].ndim()==3 && a[1].axis(2)==2 &&
+    Trial moves(a);Table patch(a,4,moves.rows,a.n(3));
+    require(a[1].ndim()==3 && a[1].axis(2)==2 &&
             a[1].cols()==moves.components);
     auto group=joint<4>,single=joint<1>;
 #if MERIDIAN_PACKET
