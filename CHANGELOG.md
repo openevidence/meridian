@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.31.1] - 2026-12-30
+
+- Updates the macOS Apple Silicon wheel runner from retired `macos-14` to `macos-15` (`MACOSX_DEPLOYMENT_TARGET=15.0`) in `.github/workflows/publish.yml`; all library code, compiled C++/CUDA kernels, and behavior are byte-identical to `0.31.0`.
+
 ## 0.31.0 — 2026-12-29
 
 ### First-Class CLI, Read-Only HPC Safety, AnnData Connectivity Graphs, `n_jobs` Control & Apple Silicon Wheel

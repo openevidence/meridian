@@ -33,7 +33,7 @@ jobs:
 
   build-macos-arm64:
     name: Build macOS Apple Silicon (arm64) compiled CPU wheel
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -42,6 +42,7 @@ jobs:
       - name: Install libomp and build delocated cp311-abi3 wheel
         env:
           MERIDIAN_BUILD_HOST: "1"
+          MACOSX_DEPLOYMENT_TARGET: "15.0"
         run: |
           brew install libomp
           export LIBOMP_PREFIX="$(brew --prefix libomp)"
