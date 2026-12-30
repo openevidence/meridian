@@ -1,5 +1,5 @@
 cff-version: 1.2.0
-message: "If you use MERIDIAN in your research, please cite it as below."
+message: "If you use MERIDIAN in your research, please cite it using the metadata below (first author: Alexander Tarashansky; corresponding author: OpenEvidence)."
 title: "MERIDIAN: Multi-Scale Particle-Mesh Manifold Embedding"
 type: software
 version: "0.30.0"
@@ -11,3 +11,7 @@ authors:
   - family-names: Tarashansky
     given-names: Alexander
     affiliation: OpenEvidence
+  - name: OpenEvidence
+contact:
+  - name: OpenEvidence
+    website: "https://www.openevidence.com"

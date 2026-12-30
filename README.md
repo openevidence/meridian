@@ -73,6 +73,20 @@ MERIDIAN builds a scale-invariant neighborhood graph from the input data, tests 
 - **Design constants audit:** [`docs/design-constants.md`](docs/design-constants.md)
 - **Citation:** [`CITATION.cff`](CITATION.cff)
 
+## Citation
+
+```bibtex
+@software{tarashansky2026meridian,
+  author  = {Tarashansky, Alexander and {OpenEvidence}},
+  title   = {MERIDIAN: Multi-Scale Particle-Mesh Manifold Embedding},
+  year    = {2026},
+  url     = {https://github.com/openevidence/meridian},
+  note    = {Corresponding author: OpenEvidence}
+}
+```
+
+See [`CITATION.cff`](CITATION.cff) for machine-readable metadata.
+
 ## License
 
 MIT — Copyright (c) 2026 Alexander Tarashansky, OpenEvidence.
