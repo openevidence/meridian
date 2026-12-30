@@ -51,7 +51,7 @@ contiguous_format = "C"
 
 def get_num_threads():
     from .. import _host
-    if _host.available():
+    if _host.available() or getattr(_host._THREAD_STATE, "threads", None) is not None:
         return _host.workers()
     from numba import get_num_threads as count
     return count()

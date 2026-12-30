@@ -2,7 +2,8 @@
 from __future__ import annotations
 
 import numpy as np
-from numba import njit, prange
+from numba import prange
+from ._numba_cache import njit
 
 from ._metrics import _SEED_ZERO, _SEED_MASS
 

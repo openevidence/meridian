@@ -54,7 +54,8 @@ static void fold(const Call& a) {
         I n=a[i].count();
         return Buffers{n,a[i].write<int>(n),a[i+1].read<Code>(n),a[i+2].write<Byte>(pairs?(n+1)/2:n)};
     };
-    for(auto [count,ids,code,tag]:{table(0),table(3)}) {
+    for(const Buffers b:{table(0),table(3)}) {
+        const I count=b.n; int* ids=b.ids; const Code* code=b.code; Byte* tag=b.tag;
         if(pairs) {
             #pragma omp parallel for simd schedule(static) num_threads(a.threads)
             for(I p=0;p<count-1;p+=2) {

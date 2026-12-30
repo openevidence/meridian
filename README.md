@@ -14,7 +14,7 @@ https://github.com/user-attachments/assets/e0ce1ad6-e28f-4232-8fa7-b83f8a99a421
 ## Install
 
 ```bash
-# CPU (NumPy, SciPy, Numba; compiled Linux x86-64 kernels bundled)
+# CPU (NumPy, SciPy, Numba; compiled Linux x86-64 and Apple Silicon arm64 kernels bundled)
 pip install meridian-embed
 
 # NVIDIA Ampere or newer on Linux (adds cuFFT; no PyTorch or runtime compiler required)
@@ -44,7 +44,13 @@ For Scanpy and AnnData workflows, pass a PCA or low-dimensional representation (
 ```python
 from meridian import embed_anndata
 
-embed_anndata(adata, use_rep="X_pca")  # writes adata.obsm["X_meridian"]
+embed_anndata(adata, use_rep="X_pca")  # also accepts obsp['connectivities'] or X_ventris/X_scVI
+```
+
+Or run directly from the command line:
+
+```bash
+meridian embed sample.h5ad --use-rep X_pca --n-jobs 8 -o out.h5ad
 ```
 
 ## Why MERIDIAN

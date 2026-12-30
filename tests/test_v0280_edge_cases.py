@@ -121,7 +121,7 @@ def test_embed_anndata_zero_feature_and_backed_hdf5_torch_free(tmp_path):
         try:
             assert _input_sha256(b1.X) == _input_sha256(b2.X) == h_mem
             with pytest.raises(ValueError, match="at least 1 feature"):
-                embed_anndata(b1, device="cpu", seed=0)
+                embed_anndata(b1, copy=True, device="cpu", seed=0)
         finally:
             b1.file.close()
             b2.file.close()

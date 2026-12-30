@@ -2,7 +2,7 @@
 import numpy as np
 
 try:
-    from numba import njit as _njit
+    from ._numba_cache import njit as _njit
 
     @_njit(cache=True)
     def _uf_roots(n: int, u: np.ndarray, v: np.ndarray) -> np.ndarray:

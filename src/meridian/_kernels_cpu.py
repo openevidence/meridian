@@ -16,7 +16,8 @@ import threading
 
 import numpy as np
 import numba as _numba
-from numba import config, get_num_threads, njit, prange, types
+from numba import config, get_num_threads, prange, types
+from ._numba_cache import can_cache as _can_cache, is_writable_dir as _is_writable_dir, njit
 from . import _arrays as xp
 
 from . import _cpu
@@ -37,8 +38,8 @@ if _NB_VER < (0, 61):
         return acc
     _init_parallel_runtime()
 
-_ON = dict(cache=True, parallel=True, fastmath=_FAST, error_model="numpy")
-_PARTS = 64            # parts of a sum over rows, at most
+_ON = dict(cache=_can_cache(__file__), parallel=True, fastmath=_FAST, error_model="numpy")
+_PARTS = 256           # upper cap for N-only reduction partitions (scales across 64-256 cores, thread-count invariant)
 _MIX = 7919            # a prime: block (j * _MIX) % n is the j-th to be done, so that every thread gets a mixture of light and heavy blocks; if it divides n, they are done in turn
 
 # The types that the kernels declare for their arguments: x is a float, n an integer, the others are arrays with one or two dimensions. An
@@ -144,7 +145,14 @@ def compile_ahead(memory: float) -> None:
         kernel, kinds = kernels[names[0]]
         kernel.compile(kinds)
         workers = int(min(get_num_threads(), xp.get_num_threads(), _WORKERS, memory / _ROOM))
-        if kernel.stats.cache_hits or memory < 2 * _ROOM or workers < 1 or not kernel.stats.cache_path:                 # it was on disk, or RAM is below two-process headroom
+        if (
+            not _can_cache(__file__)
+            or kernel.stats.cache_hits
+            or memory < 2 * _ROOM
+            or workers < 1
+            or not kernel.stats.cache_path
+            or not _is_writable_dir(kernel.stats.cache_path)
+        ):
             return
         busy = os.path.join(kernel.stats.cache_path, "meridian.compiling")
         try:
@@ -816,17 +824,18 @@ def all_on_far(Y: f2, far: i1, is_far: b1, grad: f2, pot: f1, held: f1, weight: 
 def finish(is_far: b1, grad: f2, pot: f1, held: f1, weight: f1, load: f1, total: d1, N: n, own: x, least: x):
     """The field is complete but for the row itself. The potential of a lone row can be less than what a Fourier plane rounds: it is never less than what all others on the mesh give from the far corner of
     its window. load: the push that a row takes part in, its weight times its potential."""
-    part, inside = np.zeros(_PARTS), np.zeros(_PARTS)
-    for p in prange(_PARTS):
+    nparts = _parts(N)
+    part, inside = np.zeros(nparts), np.zeros(nparts)
+    for p in prange(nparts):
         s = 0.0
-        for i in range(N * p // _PARTS, N * (p + 1) // _PARTS):
+        for i in range(N * p // nparts, N * (p + 1) // nparts):
             if not is_far[i]:
                 s += 1.0 if len(weight) == 0 else float(weight[i])
         inside[p] = s
     whole = inside.sum()
-    for p in prange(_PARTS):
+    for p in prange(nparts):
         s = 0.0
-        for i in range(N * p // _PARTS, N * (p + 1) // _PARTS):
+        for i in range(N * p // nparts, N * (p + 1) // nparts):
             u = F(1.0) if len(weight) == 0 else weight[i]
             if not is_far[i]:
                 pot[i] = max(pot[i] - u * own, F(float(least) * (whole - float(u))))
@@ -849,10 +858,11 @@ def finish(is_far: b1, grad: f2, pot: f1, held: f1, weight: f1, load: f1, total:
 
 @njit(**_ON)
 def balance(Y: f2, push: f2, near: f2, far: f2, order: f2, sums: d1, N: n):
-    part = np.zeros((_PARTS, 7))
-    for p in prange(_PARTS):
+    nparts = _parts(N)
+    part = np.zeros((nparts, 7))
+    for p in prange(nparts):
         a, b, c, d, e, x, y = 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
-        for i in range(N * p // _PARTS, N * (p + 1) // _PARTS):
+        for i in range(N * p // nparts, N * (p + 1) // nparts):
             u, v, rx, ry = float(Y[i, 0]), float(Y[i, 1]), float(push[i, 0]), float(push[i, 1])
             a += u * rx + v * ry
             b += u * float(near[i, 0]) + v * float(near[i, 1])
@@ -864,7 +874,7 @@ def balance(Y: f2, push: f2, near: f2, far: f2, order: f2, sums: d1, N: n):
             x += u
             y += v
         part[p, 0], part[p, 1], part[p, 2], part[p, 3], part[p, 4], part[p, 5], part[p, 6] = a, b, c, d, e, x, y
-    for p in range(_PARTS):
+    for p in range(nparts):
         for t in range(7):
             sums[t] += part[p, t]
 
@@ -919,10 +929,11 @@ def join(Y: f2, nb: i2, parent: i1, N: n, k: n, reach2: x):
     # Endpoint and code can share one word at this size. Without that
     # packing the extra bits are already zero.
     mask = 0xFFFFF if N <= 1 << 20 else (0xFFFFFF if N <= 1 << 24 else 0x7FFFFFFF)
-    between = np.zeros(_PARTS, np.int64)
+    nparts = _parts(N)
+    between = np.zeros(nparts, np.int64)
     across = np.empty((N, k), np.bool_)
-    for p in prange(_PARTS):
-        lo, hi = N * p // _PARTS, N * (p + 1) // _PARTS
+    for p in prange(nparts):
+        lo, hi = N * p // nparts, N * (p + 1) // nparts
         n = 0
         for i in range(lo, hi):
             for s in range(k):
@@ -935,9 +946,9 @@ def join(Y: f2, nb: i2, parent: i1, N: n, k: n, reach2: x):
                 if short and inside:
                     _unite(parent, i, j)
         between[p] = n
-    for p in range(_PARTS):
+    for p in range(nparts):
         if between[p]:
-            for i in range(N * p // _PARTS, N * (p + 1) // _PARTS):
+            for i in range(N * p // nparts, N * (p + 1) // nparts):
                 for s in range(k):
                     if across[i, s]:
                         _unite(parent, i, nb[i, s] & mask)

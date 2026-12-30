@@ -10,7 +10,8 @@ import threading
 import numba as _numba
 import math
 import numpy as np
-from numba import get_num_threads, njit, prange, set_num_threads
+from numba import get_num_threads, prange, set_num_threads
+from ._numba_cache import njit
 from . import _arrays as xp
 from ._host.ops import (
     addmm_bt, det_eigh, det_eigvalsh_batch, det_mean, det_pinv_sym, det_solve,

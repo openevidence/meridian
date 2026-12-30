@@ -220,6 +220,8 @@ def fit_meridian_megascale(model, X_np, atlas_size: int = 200_000,
     if is_pbx_source(X_np):
         X_np, _pbx_prov = load_pbx_with_provenance(X_np)
         model._pbx_latent_fingerprint_ = _pbx_prov["latent_fingerprint"]
+    if len(getattr(X_np, "shape", ())) == 2 and int(X_np.shape[1]) == 0:
+        raise ValueError("Input must have at least 1 feature (got 0).")
     dev = get_device(model.device_str)
     times = [time.perf_counter()]
     metric = getattr(model, "metric", "euclidean")

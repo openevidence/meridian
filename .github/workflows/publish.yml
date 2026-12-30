@@ -7,18 +7,18 @@ on:
 
 jobs:
   build:
-    name: Build distribution
+    name: Build sdist, pure wheel, and Linux x86_64 wheels
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Build sdist and wheel
+      - name: Build sdist and slim pure wheel, then compile CUDA images
         run: |
           python -m pip install --upgrade pip build twine numpy scipy nvidia-cuda-nvrtc-cu12==12.8.93 nvidia-cufft-cu12==11.3.3.83
-          python -W error -m build --sdist
-          python -W error -m build --wheel
+          SOURCE_DATE_EPOCH=$(git log -1 --format=%ct) python -W error -m build --sdist
+          SOURCE_DATE_EPOCH=$(git log -1 --format=%ct) python -W error -m build --wheel
           python packaging/build_cuda.py
       - name: Build Linux CPU wheels from the same sdist
         run: |
@@ -28,12 +28,38 @@ jobs:
           twine check --strict dist/*
       - uses: actions/upload-artifact@v4
         with:
-          name: python-package-distributions
+          name: python-package-distributions-linux
           path: dist/
+
+  build-macos-arm64:
+    name: Build macOS Apple Silicon (arm64) compiled CPU wheel
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install libomp and build delocated cp311-abi3 wheel
+        env:
+          MERIDIAN_BUILD_HOST: "1"
+        run: |
+          brew install libomp
+          export LIBOMP_PREFIX="$(brew --prefix libomp)"
+          python -m pip install --upgrade pip build twine delocate abi3audit numpy scipy
+          python -W error -m build --wheel
+          delocate-wheel -w wheelhouse -v dist/*.whl
+          twine check --strict wheelhouse/*.whl
+          abi3audit --strict -v wheelhouse/*.whl
+          python -m pip install --force-reinstall wheelhouse/*.whl
+          python -c "import numpy as np; from meridian import MERIDIAN, _host; assert _host.available(); x = np.random.default_rng(1).normal(size=(200, 9)).astype('f'); y = MERIDIAN(device='cpu', n_epochs=8).fit_transform(x); assert y.shape == (200, 2) and np.isfinite(y).all()"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: python-package-distributions-macos
+          path: wheelhouse/*.whl
 
   publish:
     name: Publish to PyPI
-    needs: build
+    needs: [build, build-macos-arm64]
     runs-on: ubuntu-latest
     environment:
       name: pypi
@@ -43,6 +69,10 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: python-package-distributions
+          name: python-package-distributions-linux
+          path: dist/
+      - uses: actions/download-artifact@v4
+        with:
+          name: python-package-distributions-macos
           path: dist/
       - uses: pypa/gh-action-pypi-publish@release/v1

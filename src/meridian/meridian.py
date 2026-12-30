@@ -989,6 +989,7 @@ class MERIDIAN:
         compression: float = 0.0,
         seed: int = 42,
         device: str = "auto",
+        n_jobs: int | None = None,
     ):
         if n_neighbors < 1:
             raise ValueError(f"n_neighbors must be >= 1, got {n_neighbors}")
@@ -1000,6 +1001,10 @@ class MERIDIAN:
             raise ValueError(f"grid_size must be >= 4, got {grid_size}")
         if not (0.0 <= float(compression) < 1.0):
             raise ValueError(f"compression must be in [0, 1), got {compression}")
+        if n_jobs is not None:
+            if isinstance(n_jobs, bool) or not isinstance(n_jobs, (int, np.integer)) or (int(n_jobs) != -1 and int(n_jobs) < 1):
+                raise ValueError(f"n_jobs must be None, -1, or a positive integer, got {n_jobs!r}")
+            n_jobs = int(n_jobs)
         self.n_neighbors = n_neighbors
         self.n_components = int(n_components)
         self.n_macro = n_macro
@@ -1018,7 +1023,80 @@ class MERIDIAN:
         self.metric = validate_metric(metric)
         self.compression = float(compression)
         self.seed = seed
+        self.device = device
         self.device_str = device
+        self.n_jobs = n_jobs
+
+    def get_params(self, deep: bool = True) -> dict:
+        """Return constructor parameters for scikit-learn Pipeline/clone compatibility."""
+        del deep
+        return {
+            "n_neighbors": self.n_neighbors,
+            "n_components": self.n_components,
+            "n_macro": self.n_macro,
+            "n_ivf": self.n_ivf,
+            "atlas_size": self.atlas_size,
+            "core": self.core,
+            "gamma_macro": self.gamma_macro,
+            "early_exag": self.early_exag,
+            "init_radius": self.init_radius,
+            "grid_size": self.grid_size,
+            "n_epochs": self.n_epochs,
+            "init": self.init,
+            "n_probe": self.n_probe,
+            "alpha_seed": self.alpha_seed,
+            "use_geodesic": self.use_geodesic,
+            "metric": self.metric,
+            "compression": self.compression,
+            "seed": self.seed,
+            "device": getattr(self, "device", self.device_str),
+            "n_jobs": getattr(self, "n_jobs", None),
+        }
+
+    def set_params(self, **params) -> "MERIDIAN":
+        """Set estimator parameters in place (scikit-learn compatible)."""
+        valid = self.get_params(deep=False)
+        for key, value in params.items():
+            if key not in valid:
+                raise ValueError(f"Invalid parameter {key!r} for MERIDIAN.")
+            if key == "n_jobs" and value is not None:
+                if isinstance(value, bool) or not isinstance(value, (int, np.integer)) or (int(value) != -1 and int(value) < 1):
+                    raise ValueError(f"n_jobs must be None, -1, or a positive integer, got {value!r}")
+                value = int(value)
+            elif key == "metric":
+                value = validate_metric(value)
+            elif key == "n_components":
+                if isinstance(value, bool) or not isinstance(value, (int, np.integer)) or int(value) < 2:
+                    raise ValueError(f"n_components must be an integer >= 2, got {value!r}")
+                value = int(value)
+            elif key == "n_neighbors":
+                if isinstance(value, bool) or not isinstance(value, (int, np.integer)) or int(value) < 1:
+                    raise ValueError(f"n_neighbors must be >= 1, got {value!r}")
+                value = int(value)
+            elif key == "atlas_size":
+                if isinstance(value, bool) or not isinstance(value, (int, np.integer)) or int(value) < 4:
+                    raise ValueError(f"atlas_size must be >= 4, got {value!r}")
+                value = int(value)
+            elif key == "grid_size" and value is not None:
+                if isinstance(value, bool) or not isinstance(value, (int, np.integer)) or int(value) < 4:
+                    raise ValueError(f"grid_size must be >= 4, got {value!r}")
+                value = int(value)
+            elif key == "compression":
+                if not (0.0 <= float(value) < 1.0):
+                    raise ValueError(f"compression must be in [0, 1), got {value!r}")
+                value = float(value)
+            elif key == "n_macro" and value is not None:
+                if isinstance(value, bool) or not isinstance(value, (int, np.integer)) or int(value) < 2:
+                    raise ValueError(f"n_macro must be None or an integer >= 2, got {value!r}")
+                value = int(value)
+            elif key == "n_epochs":
+                if isinstance(value, bool) or not isinstance(value, (int, np.integer)) or int(value) < 1:
+                    raise ValueError(f"n_epochs must be >= 1, got {value!r}")
+                value = int(value)
+            setattr(self, key, value)
+            if key == "device":
+                self.device_str = value
+        return self
 
     @property
     @xp.entry
@@ -1049,7 +1127,8 @@ class MERIDIAN:
         self.__dict__["_shift_ref_cache"] = value
 
     @xp.entry
-    def fit(self, X) -> "MERIDIAN":
+    def fit(self, X, y=None) -> "MERIDIAN":
+        del y
         from ._pbx import is_pbx_source, load_pbx_with_provenance
         self._pbx_latent_fingerprint_ = None
         if is_pbx_source(X):
@@ -1059,7 +1138,10 @@ class MERIDIAN:
         self.fit_backend_ = "native" if xp.native() else ("native" if self._every_row_device().type == "cuda" else "cpu")
         self.fit_route_ = {"rows": "all", "reason": None}
         if metric == "precomputed":
-            return self._fit_reference(X, atlas=False)
+            from . import _host
+            n_rows = int(X.shape[0]) if hasattr(X, "shape") and len(X.shape) >= 1 else None
+            with _host.use_threads(getattr(self, "n_jobs", None), n_rows=n_rows):
+                return self._fit_reference(X, atlas=False)
 
         is_backed = _is_backed_dataset(X)
         if _is_sparse(X) or is_backed:
@@ -1074,7 +1156,9 @@ class MERIDIAN:
             raise ValueError("Input must have at least 1 feature (got 0).")
         if X.shape[0] < 4:
             raise ValueError(f"MERIDIAN requires at least 4 samples, got N={X.shape[0]}")
-        return self._fit_rows(_materialize_backed(X) if is_backed and X.shape[0] > self.atlas_size else X)
+        from . import _host
+        with _host.use_threads(getattr(self, "n_jobs", None), n_rows=int(X.shape[0])):
+            return self._fit_rows(_materialize_backed(X) if is_backed and X.shape[0] > self.atlas_size else X)
 
     def _fit_rows(self, X) -> "MERIDIAN":
         """Optimise every row under the law of `_allrows`, if it covers the options and the memory allows.
@@ -1122,12 +1206,6 @@ class MERIDIAN:
 
         if self.n_components != 2 or getattr(self, "compression", 0.0) != 0.0 or self.core or 4 * self.n_neighbors > 256:
             return "only for 2-D maps with at most 64 neighbours, without compression and core"
-        if abs(float(self.early_exag) - 12.0) > 1e-12:
-            warnings.warn(
-                "`early_exag` is unused by the default 2-D all-rows layout; it applies only to 3-D/n-D or landmark layouts.",
-                UserWarning,
-                stacklevel=4,
-            )
         dev, N, D = self._every_row_device(), int(X.shape[0]), int(X.shape[1])
         if dev != get_device(self.device_str):
             warnings.warn('The CUDA driver is unavailable; fitting on the CPU instead.', RuntimeWarning, stacklevel=4)
@@ -1148,6 +1226,12 @@ class MERIDIAN:
         if dev.type != "cuda":
             if need > free:
                 return f"all {N:,} rows need about {need / 2**30:.1f} GB of memory, {free / 2**30:.1f} GB are free"
+            if abs(float(self.early_exag) - 12.0) > 1e-12:
+                warnings.warn(
+                    "`early_exag` is unused by the default 2-D all-rows layout; it applies only to 3-D/n-D or landmark layouts.",
+                    UserWarning,
+                    stacklevel=4,
+                )
             try:
                 self._fit_reference(X, atlas=False, all_rows=True, **options)
                 return None
@@ -1188,6 +1272,12 @@ class MERIDIAN:
                 else:
                     self._fit_reference(X, atlas=False, all_rows=True, **options)
                     self._fit_streamed = False
+                if abs(float(self.early_exag) - 12.0) > 1e-12:
+                    warnings.warn(
+                        "`early_exag` is unused by the default 2-D all-rows layout; it applies only to 3-D/n-D or landmark layouts.",
+                        UserWarning,
+                        stacklevel=4,
+                    )
                 return None
             except (xp.cuda.OutOfMemoryError, MeshCrowdingFallback, HostMemoryShortage, OSError, RuntimeError) as exc:
                 if isinstance(exc, MeshCrowdingFallback):
@@ -2175,7 +2265,8 @@ class MERIDIAN:
         self._dev_cache = st
         return st
 
-    def fit_transform(self, X) -> np.ndarray:
+    def fit_transform(self, X, y=None) -> np.ndarray:
+        del y
         self.fit(X)
         return self.embedding_.copy()
 
@@ -2189,6 +2280,25 @@ class MERIDIAN:
         chunk_size: int = 4096,
     ) -> dict[str, np.ndarray]:
         """Zero-drift online local-mode projection, calibrated novelty, and distortion diagnostics."""
+        from . import _host
+        n_rows = int(X_new.shape[0]) if hasattr(X_new, "shape") and len(X_new.shape) >= 1 else None
+        with _host.use_threads(getattr(self, "n_jobs", None), n_rows=n_rows):
+            return self._transform_with_diagnostics_impl(
+                X_new,
+                n_newton=n_newton,
+                compute_ift=compute_ift,
+                return_diagnostics=return_diagnostics,
+                chunk_size=chunk_size,
+            )
+
+    def _transform_with_diagnostics_impl(
+        self,
+        X_new,
+        n_newton: int = 10,
+        compute_ift: bool = True,
+        return_diagnostics: bool = True,
+        chunk_size: int = 4096,
+    ) -> dict[str, np.ndarray]:
         if n_newton < 0 or chunk_size < 1:
             raise ValueError("Expected nonnegative n_newton and positive chunk_size")
         from ._pbx import check_pbx_latent_compatibility, is_pbx_source, load_pbx_with_provenance
@@ -2353,6 +2463,24 @@ class MERIDIAN:
 
     @xp.entry
     def partial_fit(
+        self,
+        X_new,
+        *,
+        freeze_reference: bool = True,
+        n_update_epochs: int | None = None,
+        atlas_size: int | None = None,
+    ) -> "MERIDIAN":
+        from . import _host
+        n_rows = int(X_new.shape[0]) if hasattr(X_new, "shape") and len(X_new.shape) >= 1 else None
+        with _host.use_threads(getattr(self, "n_jobs", None), n_rows=n_rows):
+            return self._partial_fit_impl(
+                X_new,
+                freeze_reference=freeze_reference,
+                n_update_epochs=n_update_epochs,
+                atlas_size=atlas_size,
+            )
+
+    def _partial_fit_impl(
         self,
         X_new,
         *,

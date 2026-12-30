@@ -1,6 +1,6 @@
-# Principal Fixed Dimensionless Constants (MERIDIAN v0.30.0)
+# Principal Fixed Dimensionless Constants (MERIDIAN v0.31.0)
 
-MERIDIAN has **zero dataset-specific tuning knobs** (every dataset runs the same default call `MERIDIAN().fit_transform(X)`). Like every practical numerical algorithm, it retains a small set of fixed dimensionless structural and numerical constants. Below is the audit of MERIDIAN's principal fixed constants through `v0.30.0` (live PyTorch-free runtime: native CUDA Driver + cuFFT + precompiled 8-arch cubins on GPU, compiled C++20/OpenMP `_host` accelerator with runtime AVX-512/AVX2/scalar dispatch + portable Numba fallback on CPU). Exactly **6 open non-derived statistical constants** remain (plus hardware/tiling thresholds); historical per-release sweep logs follow below.
+MERIDIAN has **zero dataset-specific tuning knobs** (every dataset runs the same default call `MERIDIAN().fit_transform(X)`). Like every practical numerical algorithm, it retains a small set of fixed dimensionless structural and numerical constants. Below is the audit of MERIDIAN's principal fixed constants through `v0.31.0` (live PyTorch-free runtime: native CUDA Driver + cuFFT + precompiled 8-arch cubins on GPU, compiled C++20/OpenMP `_host` accelerator with runtime AVX-512/AVX2/scalar dispatch + portable Numba fallback on CPU). Exactly **6 open non-derived statistical constants** remain (plus hardware/tiling thresholds); historical per-release sweep logs follow below.
 
 ## 1. Multi-Scale Local Affinities (`primitives.py`, `meridian.py`, `_metrics.py`)
 - `k_local = 15` (`n_neighbors` default): standard local neighborhood scale.

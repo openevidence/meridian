@@ -84,8 +84,50 @@ def _input_sha256(X: Any) -> str:
     return h.hexdigest()
 
 
+_DEFAULT_OBSM_KEYS = (
+    "X_pca",
+    "X_ventris",
+    "X_meniscus",
+    "X_scVI",
+    "X_scvi",
+    "X_pca_harmony",
+    "X_harmony",
+    "X_lsi",
+    "X_svd",
+)
+
+
+def _connectivities_to_distances(conn: Any) -> sparse.csr_matrix:
+    """Convert a sparse affinity/connectivity graph (w > 0) monotonically into strictly positive distances.
+
+    Normalizes positive weights in float64 (``w_norm = w / w_max`` in ``(0, 1]``) and maps via
+    ``d = log(2) - log(w_norm) = -log(0.5 * w_norm)``, which is strictly positive (``>= log(2)``),
+    strictly monotone decreasing, exactly scale-invariant under positive rescaling of ``conn``,
+    and avoids collapsing ``w == w_max`` edges to near-zero geodesic chains.
+    """
+    if sparse.issparse(conn):
+        csr = conn.tocsr(copy=True)
+    else:
+        arr = np.asarray(conn, dtype=np.float64)
+        if np.any(~np.isfinite(arr)) or np.any(arr < 0.0):
+            raise ValueError("Connectivity graph weights must be finite and non-negative.")
+        csr = sparse.csr_matrix(arr)
+    csr.eliminate_zeros()
+    if csr.nnz == 0:
+        return csr.astype(np.float32)
+    data = np.asarray(csr.data, dtype=np.float64)
+    if np.any(~np.isfinite(data)) or np.any(data < 0.0):
+        raise ValueError("Connectivity graph weights must be finite and non-negative.")
+    w_max = float(data.max())
+    if w_max <= 0.0:
+        return csr.astype(np.float32)
+    w_norm = np.clip(data / w_max, 1e-12, 1.0)
+    csr.data = (-np.log(0.5 * w_norm)).astype(np.float32)
+    return csr
+
+
 def _resolve_input(adata: Any, use_rep: str | None, neighbors_key: str | None, metric: str | None):
-    """Select the feature matrix or precomputed k-NN distance graph from an AnnData-like object."""
+    """Select the feature matrix or precomputed k-NN distance/connectivity graph from an AnnData-like object."""
     if neighbors_key is not None and use_rep is not None:
         raise ValueError("Specify at most one of use_rep and neighbors_key.")
 
@@ -94,16 +136,22 @@ def _resolve_input(adata: Any, use_rep: str | None, neighbors_key: str | None, m
             raise TypeError("Expected an AnnData-like object with an .obsp mapping.")
         nkey = neighbors_key or "neighbors"
         dist_key = None
+        conn_key = None
         if hasattr(adata, "uns") and nkey in adata.uns and isinstance(adata.uns[nkey], dict):
             dist_key = adata.uns[nkey].get("distances_key")
+            conn_key = adata.uns[nkey].get("connectivities_key")
         if dist_key is None:
             dist_key = "distances" if nkey == "neighbors" else f"{nkey}_distances"
-        if dist_key not in adata.obsp:
-            raise KeyError(
-                f"Precomputed distance graph {dist_key!r} not found in adata.obsp "
-                f"(available: {list(adata.obsp.keys())})."
-            )
-        return adata.obsp[dist_key], "precomputed", f"obsp:{dist_key}"
+        if conn_key is None:
+            conn_key = "connectivities" if nkey == "neighbors" else f"{nkey}_connectivities"
+        if dist_key in adata.obsp:
+            return adata.obsp[dist_key], "precomputed", f"obsp:{dist_key}"
+        if conn_key in adata.obsp:
+            return _connectivities_to_distances(adata.obsp[conn_key]), "precomputed", f"obsp:{conn_key}"
+        raise KeyError(
+            f"Neither distance graph {dist_key!r} nor connectivity graph {conn_key!r} found in adata.obsp "
+            f"(available: {list(adata.obsp.keys())})."
+        )
 
     if use_rep is not None:
         if use_rep == "X":
@@ -113,8 +161,10 @@ def _resolve_input(adata: Any, use_rep: str | None, neighbors_key: str | None, m
             raise KeyError(f"Representation {use_rep!r} not found in adata.obsm (available: {avail}).")
         return adata.obsm[use_rep], metric or "euclidean", f"obsm:{use_rep}"
 
-    if hasattr(adata, "obsm") and "X_pca" in adata.obsm:
-        return adata.obsm["X_pca"], metric or "euclidean", "obsm:X_pca"
+    if hasattr(adata, "obsm"):
+        for key in _DEFAULT_OBSM_KEYS:
+            if key in adata.obsm:
+                return adata.obsm[key], metric or "euclidean", f"obsm:{key}"
     if hasattr(adata, "X"):
         return adata.X, metric or "euclidean", "X"
     raise TypeError("Expected an AnnData-like object with .obsm or .X.")
@@ -168,19 +218,35 @@ def embed_anndata(
     **meridian_kwargs
         Forwarded to ``MERIDIAN(...)`` when fitting a new model.
     """
-    from ._pbx import is_pbx_source, read_pbx
+    from ._pbx import _latent_fingerprint, check_pbx_latent_compatibility, is_pbx_source, read_pbx
     from_pbx = is_pbx_source(adata)
     if from_pbx:
         target = read_pbx(adata, as_anndata=True)
         if use_rep is None and neighbors_key is None and metric != "precomputed" and "X_latent" in target.obsm:
             use_rep = "X_latent"
     else:
-        target = adata.copy() if copy else adata
+        if not copy and getattr(adata, "isbacked", False):
+            fmode = getattr(getattr(adata, "file", None), "_filemode", "r")
+            if str(fmode) == "r":
+                raise ValueError(
+                    "Cannot mutate a read-only backed AnnData (backed='r') in place; "
+                    "pass copy=True or call adata.to_memory() first."
+                )
+        target = (adata.to_memory() if getattr(adata, "isbacked", False) else adata.copy()) if copy else adata
     X_in, resolved_metric, source_label = _resolve_input(target, use_rep, neighbors_key, metric)
+    pbx_latent_fp: str | None = None
+    if from_pbx and source_label == "obsm:X_latent":
+        pbx_latent_fp = _latent_fingerprint(X_in, int(target.n_obs), int(target.n_vars))
 
     if model is not None:
         if meridian_kwargs:
             raise ValueError("Do not pass MERIDIAN constructor kwargs when projecting with an existing model.")
+        if pbx_latent_fp is not None:
+            check_pbx_latent_compatibility(
+                model,
+                pbx_latent_fp,
+                op="embed_anndata",
+            )
         if diagnostics_prefix is not None:
             res = model.transform_with_diagnostics(X_in, compute_ift=False, return_diagnostics=True)
             coords = res["Y"]
@@ -196,6 +262,8 @@ def embed_anndata(
             raise ValueError("Pass metric as the explicit metric= argument, not in meridian_kwargs.")
         fitted = MERIDIAN(metric=resolved_metric, **meridian_kwargs)
         coords = fitted.fit_transform(X_in)
+        if pbx_latent_fp is not None:
+            fitted._pbx_latent_fingerprint_ = pbx_latent_fp
 
     target.obsm[key_added] = np.asarray(coords, dtype=np.float32)
 
