@@ -23,7 +23,54 @@ def _validate_output_path(out_path: str) -> str:
     )
 
 
-def _load_input(path: str, npz_key: str | None = None):
+def _load_delimited(path: str, delimiter: str, has_header: bool = False) -> np.ndarray:
+    """Load a numeric CSV/TSV matrix, skipping leading blank lines and explicit or auto-detected header rows."""
+    def _non_num_count(line_str: str) -> tuple[int, int]:
+        toks = [t.strip() for t in line_str.split(delimiter)]
+        bad = 0
+        for t in toks:
+            try:
+                float(t)
+            except ValueError:
+                bad += 1
+        return bad, len(toks)
+
+    first_idx = -1
+    first_line = ""
+    second_line = ""
+    with open(path, "r", encoding="utf-8") as fh:
+        for idx, line in enumerate(fh):
+            s = line.strip()
+            if not s:
+                continue
+            if first_idx < 0:
+                first_idx = idx
+                first_line = s
+            else:
+                second_line = s
+                break
+
+    skip = (first_idx + 1) if (has_header and first_idx >= 0) else 0
+    if not has_header and first_idx >= 0:
+        bad0, n0 = _non_num_count(first_line)
+        if bad0 == n0 and n0 > 0:
+            skip = first_idx + 1
+        elif bad0 > 0 and second_line:
+            bad1, n1 = _non_num_count(second_line)
+            if bad1 == 0 and n1 > 0:
+                skip = first_idx + 1
+    try:
+        arr = np.loadtxt(path, delimiter=delimiter, dtype=np.float32, skiprows=skip)
+    except ValueError as exc:
+        raise ValueError(
+            f"Failed to parse numeric matrix from {path!r} (if the file contains a non-numeric row-name column, drop it first): {exc}"
+        ) from exc
+    if arr.ndim == 1:
+        arr = arr[None, :]
+    return arr
+
+
+def _load_input(path: str, npz_key: str | None = None, has_header: bool = False):
     """Load an input matrix or AnnData/PBX source from disk (or HTTP(S) .pbx URL)."""
     from ._pbx import is_pbx_source
 
@@ -49,9 +96,9 @@ def _load_input(path: str, npz_key: str | None = None):
             raise ValueError(f"Key {npz_key!r} not found in {path!r} (available: {list(data.files)}).")
         return "array", data[key]
     if lower.endswith(".tsv"):
-        return "array", np.loadtxt(path, delimiter="\t", dtype=np.float32)
+        return "array", _load_delimited(path, "\t", has_header=has_header)
     if lower.endswith(".csv"):
-        return "array", np.loadtxt(path, delimiter=",", dtype=np.float32)
+        return "array", _load_delimited(path, ",", has_header=has_header)
     raise ValueError(f"Unsupported input format for {path!r}. Expected .h5ad, .pbx, .npy, .npz, .csv, or .tsv.")
 
 
@@ -102,7 +149,7 @@ def _cmd_embed(args: argparse.Namespace) -> int:
     from .meridian import MERIDIAN
 
     out_ext = _validate_output_path(args.output)
-    kind, obj = _load_input(args.input, npz_key=args.npz_key)
+    kind, obj = _load_input(args.input, npz_key=args.npz_key, has_header=bool(getattr(args, "has_header", False)))
     if kind == "array" and args.use_rep is not None:
         raise ValueError("--use-rep is only valid with .h5ad or .pbx inputs.")
     if kind == "array" and args.neighbors_key is not None:
@@ -156,7 +203,7 @@ def _cmd_transform(args: argparse.Namespace) -> int:
     if args.device is not None:
         model.set_params(device=args.device)
 
-    kind, obj = _load_input(args.input, npz_key=args.npz_key)
+    kind, obj = _load_input(args.input, npz_key=args.npz_key, has_header=bool(getattr(args, "has_header", False)))
     if kind == "array" and args.use_rep is not None:
         raise ValueError("--use-rep is only valid with .h5ad or .pbx inputs.")
 
@@ -205,6 +252,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_emb.add_argument("--neighbors-key", default=None, help="Scanpy neighbors key in adata.obsp.")
     p_emb.add_argument("--key-added", default="X_meridian", help="Key written to adata.obsm or .npz.")
     p_emb.add_argument("--npz-key", default=None, help="Array key when reading .npz files.")
+    p_emb.add_argument("--has-header", action="store_true", help="Skip the first header row when reading .csv/.tsv inputs.")
     p_emb.add_argument("--n-components", type=int, default=2, help="Output embedding dimension (>= 2).")
     p_emb.add_argument("--n-neighbors", type=int, default=15, help="Local neighborhood size.")
     p_emb.add_argument("--metric", default=None, help="Distance metric (euclidean, cosine, correlation, precomputed).")
@@ -222,6 +270,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_tr.add_argument("--use-rep", default=None, help="Key in adata.obsm (e.g. X_pca) or 'X'.")
     p_tr.add_argument("--key-added", default="X_meridian", help="Key written to adata.obsm or .npz.")
     p_tr.add_argument("--npz-key", default=None, help="Array key when reading .npz files.")
+    p_tr.add_argument("--has-header", action="store_true", help="Skip the first header row when reading .csv/.tsv inputs.")
     p_tr.add_argument("--diagnostics-prefix", default=None, help="Prefix for OOD diagnostics in adata.obs/.npz.")
     p_tr.add_argument("--n-jobs", type=int, default=None, help="Override CPU thread limit.")
     p_tr.add_argument("--device", default=None, help="Override device (cpu, cuda, auto).")

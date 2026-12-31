@@ -48,9 +48,6 @@ _SLOTS = _Slots()
 
 def _launch_ex(source, name, tensors, scalars, blocks, threads, *, fast_math=False):
     """Launch CUDA kernel accepting int, float, or ctypes scalar arguments; for tensors on the CPU, its twin in `_kernels_cpu`."""
-    if xp.native():
-        xp.state().launch(source, name, (*tensors, *scalars), blocks, threads, fast=fast_math)
-        return True
     dev = next(t.device for t in tensors if t is not None)
     if dev.type == "cpu":
         from . import _host
@@ -58,6 +55,9 @@ def _launch_ex(source, name, tensors, scalars, blocks, threads, *, fast_math=Fal
             return True
         from ._kernels_cpu import run
         return run(name, tensors, scalars)
+    if xp.native():
+        xp.state().launch(source, name, (*tensors, *scalars), blocks, threads, fast=fast_math)
+        return True
     driver = _get_driver()
     if driver is None:
         return False

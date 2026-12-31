@@ -84,7 +84,8 @@ def test_issue38_true_atlas_path_and_cpp_python_parity(monkeypatch):
     from meridian.ood import place_among_landmarks
 
     X_ref, t_ref, X_q, t_q = _issue38_sheet(0, n_ref=1200, d=30, sigma=0.8)
-    m = MERIDIAN(n_components=3, device="cpu", seed=0, atlas_size=400).fit(X_ref)
+    from meridian.megascale import fit_meridian_megascale
+    m = fit_meridian_megascale(MERIDIAN(n_components=3, device="cpu", seed=0, atlas_size=400), X_ref, atlas_size=400)
     assert getattr(m, "_is_atlas", False) is True
     Y_q = m.transform(X_q)
     assert np.all(np.isfinite(Y_q))

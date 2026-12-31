@@ -209,6 +209,14 @@ def _all_rows_memory(N: int, D: int, k: int, n_patch: int, grid_size: int | None
     return int(max(N * building + 1.05e9 + 60 * n_patch**2, N * mapping + 1.8e9 * (g_peak / 4096) ** 2 + 0.3e9, N * memory(D, k) + 0.3e9))
 
 
+def _general_all_rows_memory(N: int, D: int, k: int, out_dim: int, *, is_sparse: bool = False, nnz: int = 0) -> int:
+    """Memory estimate (bytes) for all-rows optimization when n_components >= 3, n_neighbors > 64, or sparse CSR."""
+    k_shell = min(4 * max(1, k), max(1, N - 1))
+    data_bytes = (12 * int(nnz) + 16 * N + 16 * D) if is_sparse else (4 * N * D)
+    graph_bytes = N * (40 * k_shell + 32 * out_dim + 192)
+    return int(data_bytes + graph_bytes + 256 * 1024 * 1024)
+
+
 def free_memory(
     *,
     meminfo_path: str = "/proc/meminfo",
@@ -1098,6 +1106,23 @@ class MERIDIAN:
                 self.device_str = value
         return self
 
+    def __sklearn_is_fitted__(self) -> bool:
+        """Report fitted state for scikit-learn >= 1.6 Pipeline.transform() / check_is_fitted()."""
+        return hasattr(self, "embedding_")
+
+    def __sklearn_tags__(self):
+        """Return scikit-learn >= 1.6 estimator tags without making scikit-learn a hard dependency."""
+        try:
+            from sklearn.utils._tags import InputTags, Tags, TargetTags, TransformerTags
+            return Tags(
+                estimator_type="transformer",
+                target_tags=TargetTags(required=False),
+                transformer_tags=TransformerTags(),
+                input_tags=InputTags(sparse=True, two_d_array=True),
+            )
+        except Exception:
+            return None
+
     @property
     @xp.entry
     def _shift_ref(self) -> xp.Tensor:
@@ -1204,8 +1229,44 @@ class MERIDIAN:
         """Fit all rows of X, or return the reason why not."""
         from ._repulsion_cuda import MeshCrowdingFallback
 
-        if self.n_components != 2 or getattr(self, "compression", 0.0) != 0.0 or self.core or 4 * self.n_neighbors > 256:
-            return "only for 2-D maps with at most 64 neighbours, without compression and core"
+        if getattr(self, "compression", 0.0) != 0.0 or self.core:
+            return "only without compression and core"
+        metric = validate_metric(getattr(self, "metric", "euclidean"))
+        is_sp = _is_sparse(X)
+        # Native sparse CSR activates strictly when CSR storage (12*nnz + 4*N bytes) is smaller than dense float32 (4*N*D bytes)
+        use_native_sparse = (
+            is_sp
+            and metric in ("euclidean", "cosine")
+            and (12 * int(getattr(X, "nnz", 0)) + 4 * int(X.shape[0]) < 4 * int(X.shape[0]) * int(X.shape[1]))
+        )
+        use_general_all_rows = (
+            self.n_components != 2
+            or 4 * self.n_neighbors > 256
+            or use_native_sparse
+        )
+        if use_general_all_rows:
+            N, D = int(X.shape[0]), int(X.shape[1])
+            nnz = int(getattr(X, "nnz", 0)) if use_native_sparse else 0
+            dev = get_device(self.device_str)
+            if use_native_sparse:
+                # Native sparse CSR k-NN & optimization runs cleanly on CPU without dense (N, D) VRAM/RAM!
+                dev = xp.device("cpu")
+            xp.require_backend(dev)
+            need = _general_all_rows_memory(N, D, self.n_neighbors, int(self.n_components), is_sparse=use_native_sparse, nnz=nnz)
+            if dev.type == "cuda":
+                raw_free = xp.cuda.mem_get_info(dev)[0]
+                free = raw_free + xp.cuda.memory_reserved(dev) - xp.cuda.memory_allocated(dev)
+            else:
+                free = free_memory()
+            if need > free:
+                return f"all {N:,} rows need about {need / 2**30:.1f} GB of memory, {free / 2**30:.1f} GB are free"
+            try:
+                self._fit_reference(X, atlas=False, all_rows=False, **options)
+                return None
+            except (MemoryError, RuntimeError) as exc:
+                if isinstance(exc, MemoryError) or xp.allocation_error(exc) or "out of memory" in str(exc).lower():
+                    return f"out of memory with all {N:,} rows ({type(exc).__name__}), {free / 2**30:.1f} GB were free"
+                raise
         dev, N, D = self._every_row_device(), int(X.shape[0]), int(X.shape[1])
         if dev != get_device(self.device_str):
             warnings.warn('The CUDA driver is unavailable; fitting on the CPU instead.', RuntimeWarning, stacklevel=4)
@@ -1298,6 +1359,7 @@ class MERIDIAN:
         return reason
 
     def _fit_empty_latent(self, n_samples: int) -> "MERIDIAN":
+        self.__dict__.pop("_conformal_cal_novelty_", None)
         warnings.warn(
             f"MERIDIAN received an empty ({n_samples}, 0) input latent (zero features); "
             "returning an empty (N, 0) embedding with has_latent_structure_=False and no invented layout.",
@@ -1334,7 +1396,9 @@ class MERIDIAN:
     ):
         """start: with all_rows, the map to start from; X_arr then holds rows as transform() prepares them, and n_epochs is the length of the whole run."""
         self._is_atlas = atlas
+        self._X_ref_sparse = None
         self.has_latent_structure_ = True
+        self.__dict__.pop("_conformal_cal_novelty_", None)
         out_dim = int(getattr(self, "n_components", 2))
         metric = getattr(self, "metric", "euclidean")
         dev = self._every_row_device() if all_rows else get_device(self.device_str)
@@ -1482,6 +1546,26 @@ class MERIDIAN:
                     self._x_mean = x_mean
                     self._x_scale = x_scale
                     t_blk = t64 = c64 = None                                                 # the last chunk would stay on the device during the whole fit
+            elif (
+                is_sp
+                and metric in ("euclidean", "cosine")
+                and not all_rows
+                and (12 * int(getattr(X_src, "nnz", 0)) + 4 * N < 4 * N * D)
+            ):
+                from ._sparse_knn import SparseNormalizedCSR
+                if metric == "euclidean" and x_mean_override is not None and x_scale_override is not None:
+                    x_mean = np.asarray(x_mean_override, dtype=np.float64)
+                    x_scale = float(x_scale_override)
+                else:
+                    x_mean, x_scale = preprocess_fit_stats(X_src, metric)
+                self._x_mean = x_mean
+                self._x_scale = x_scale
+                X_t = SparseNormalizedCSR.from_csr(X_src, metric, x_mean, x_scale, keep_raw=True)
+                dev = xp.device("cpu")
+                xp.require_backend(dev)
+                is_cuda = False
+                if mass_pt_t is not None and mass_pt_t.device != dev:
+                    mass_pt_t = mass_pt_t.cpu()
             else:
                 if metric == "euclidean" and x_mean_override is not None and x_scale_override is not None:
                     x_mean = np.asarray(x_mean_override, dtype=np.float64)
@@ -1523,6 +1607,17 @@ class MERIDIAN:
                     row_of, knn_idx, knn_dists, row_list, found = probe_knn(X_t, k_shell, seed=self.seed)
                 ivf_centroids, ivf_assign, self._n_probe_eff = found.centers.cpu(), row_list.to(xp.int32).cpu(), found.probes
                 del found
+            elif getattr(X_t, "is_sparse_ref", False):
+                from ._sparse_knn import sparse_density_tempered_seeding, sparse_knn
+                ivf_centroids, ivf_assign, _ = sparse_density_tempered_seeding(
+                    X_t, n_landmarks=M_ivf, alpha=self.alpha_seed, seed=self.seed, n_lloyd=2, dev=dev
+                )
+                n_probe_eff = min(n_probe_eff, int(ivf_centroids.shape[0]))
+                self._n_probe_eff = n_probe_eff
+                knn_idx, knn_dists = sparse_knn(
+                    X_t, X_t, k=k_shell, ivf_centroids=ivf_centroids, ivf_assign=ivf_assign,
+                    n_probe=n_probe_eff, exclude_self=True, dev=dev
+                )
             elif not need_ivf:
                 ivf_centroids = None
                 ivf_assign = None
@@ -1579,12 +1674,22 @@ class MERIDIAN:
                 del knn_idx, knn_dists
 
             # 2. Unified density-tempered macro patches across CPU and GPU (closes backend centroid gap!)
-            macro_centroids, macro_assign, _ = density_tempered_seeding(
-                X_t, n_landmarks=M_macro, alpha=self.alpha_seed, seed=self.seed + 5, n_lloyd=3
-            )
-            lm_idx, B_vals, lm_mass = build_soft_barycenter_weights(
-                X_t, macro_centroids, k_soft=4, mass_pt=mass_pt_t,
-            )
+            if getattr(X_t, "is_sparse_ref", False):
+                from ._sparse_knn import sparse_density_tempered_seeding, sparse_soft_barycenters
+                macro_centroids, macro_assign, _ = sparse_density_tempered_seeding(
+                    X_t, n_landmarks=M_macro, alpha=self.alpha_seed, seed=self.seed + 5, n_lloyd=3, dev=dev
+                )
+                M_macro = int(macro_centroids.shape[0])
+                lm_idx, B_vals, lm_mass = sparse_soft_barycenters(
+                    X_t, macro_centroids, k_soft=4, mass_pt=mass_pt_t, dev=dev
+                )
+            else:
+                macro_centroids, macro_assign, _ = density_tempered_seeding(
+                    X_t, n_landmarks=M_macro, alpha=self.alpha_seed, seed=self.seed + 5, n_lloyd=3
+                )
+                lm_idx, B_vals, lm_mass = build_soft_barycenter_weights(
+                    X_t, macro_centroids, k_soft=4, mass_pt=mass_pt_t,
+                )
             self._macro_assign_ref = macro_assign.detach().cpu()
 
             # 3. Single-pass developable-sheet Gauss metric (with exact algebraic short-circuit)
@@ -1595,8 +1700,13 @@ class MERIDIAN:
             if self.use_geodesic and out_dim == 2:
                 # The smallest fragment of a patch that counts is 4 rows; of more than 200,000 rows, the same share.
                 fragments = dict(min_fragment=max(4, math.ceil(N / 50_000)), on_device=True) if all_rows else {}
+                is_sp_ref_fit = bool(getattr(X_t, "is_sparse_ref", False))
                 D_macro, alpha_geo, geo_diag = compute_developable_macro_metric(
-                    macro_centroids, macro_assign, knn_idx_loc, lm_mass, X=X_t, mass_pt=mass_pt_t, **fragments,
+                    macro_centroids, macro_assign, knn_idx_loc, lm_mass,
+                    X=None if is_sp_ref_fit else X_t,
+                    mass_pt=mass_pt_t,
+                    apply_1d_guards=True if is_sp_ref_fit else None,
+                    **fragments,
                 )
                 sp_c = geo_diag.pop("_split_centroids", None)
                 sp_a = geo_diag.pop("_split_assign", None)
@@ -1614,9 +1724,15 @@ class MERIDIAN:
                         straight = straight.fill_diagonal_(1.0).clamp_min(1e-30)
                         stretch = xp.nan_to_num(D_macro.double() / straight, posinf=1e6).clamp_(1.0, 1e6).fill_diagonal_(1.0)
                     if all_rows or sp_c is not None and sp_a is not None:
-                        lm_idx, B_vals, lm_mass = build_soft_barycenter_weights(
-                            X_t, macro_centroids, k_soft=4, mass_pt=mass_pt_t, stretch=stretch,
-                        )
+                        if getattr(X_t, "is_sparse_ref", False):
+                            from ._sparse_knn import sparse_soft_barycenters
+                            lm_idx, B_vals, lm_mass = sparse_soft_barycenters(
+                                X_t, macro_centroids, k_soft=4, mass_pt=mass_pt_t, dev=dev
+                            )
+                        else:
+                            lm_idx, B_vals, lm_mass = build_soft_barycenter_weights(
+                                X_t, macro_centroids, k_soft=4, mass_pt=mass_pt_t, stretch=stretch,
+                            )
                     alpha_pt = (B_vals * xp.migrate(geo_diag["alpha_patch"]).to(dev)[lm_idx]).sum(dim=1)
             else:
                 with xp.no_grad():
@@ -1817,7 +1933,15 @@ class MERIDIAN:
                         N, generator=xp.Generator(device="cpu").manual_seed(self.seed + 23)
                     )[:L].to(dev)
                     if X_t is not None:
-                        T_amb = xp.cdist(X_t, X_t[lm_pts], compute_mode="donot_use_mm_for_euclid_dist")
+                        if getattr(X_t, "is_sparse_ref", False):
+                            lm_c = X_t.row_to_dense(lm_pts.detach().cpu().numpy())
+                            T_amb = xp.as_tensor(
+                                np.sqrt(np.maximum(X_t.dense_sqdist_slice(0, N, lm_c), 0.0)),
+                                device=dev,
+                                dtype=xp.float32,
+                            )
+                        else:
+                            T_amb = xp.cdist(X_t, X_t[lm_pts], compute_mode="donot_use_mm_for_euclid_dist")
                         if alpha_pt is not None:
                             D_m_lm = (D_init[:, lm_idx[lm_pts]] * B_vals[lm_pts].unsqueeze(0)).sum(dim=2)
                             T_geo = (B_vals.unsqueeze(2) * D_m_lm[lm_idx]).sum(dim=1)
@@ -2020,8 +2144,23 @@ class MERIDIAN:
 
             # 7. Unified per-chart local intrinsic-dimension overlapping Morton chart polish
             if not atlas and not all_rows and N >= 4 and X_t is not None:
-                from ._charts import refine_on_device
-                Y = refine_on_device(X_t, Y, k_eff, steps=None, w_iso=None)
+                if getattr(X_t, "is_sparse_ref", False):
+                    from ._charts import refine
+                    Y_ref_np = refine(
+                        X_t.active_raw_csr(),
+                        Y.detach().cpu().numpy().astype(np.float32, copy=False),
+                        k_eff,
+                        None,
+                        dev,
+                        X_t.active_x_mean(),
+                        X_t.x_scale,
+                        metric=X_t.metric,
+                        w_iso=None,
+                    )
+                    Y = xp.as_tensor(Y_ref_np, device=dev, dtype=xp.float32)
+                else:
+                    from ._charts import refine_on_device
+                    Y = refine_on_device(X_t, Y, k_eff, steps=None, w_iso=None)
 
             B_vals_zf = (B_vals * mass_pt_t.unsqueeze(1)) if mass_pt_t is not None else B_vals
             Z_final = _compute_barycenters(Y, lm_idx, B_vals_zf, lm_mass)
@@ -2058,14 +2197,19 @@ class MERIDIAN:
         if not atlas or X_t is None:
             self._sinkhorn_dual = None
             self._sinkhorn_gamma = 0.0
-        if atlas and X_t is not None:
+        if atlas and X_t is not None and not getattr(X_t, "is_sparse_ref", False):
             from ._atlas import fit_routes
             links, knn_idx_loc, knn_dists_loc = fit_routes(X_t, ivf_centroids, ivf_assign, knn_idx_loc, n_probe_eff)
             self._list_links = links.cpu()
         self._ood_state = fit_ood_state(knn_idx_loc, knn_dists_loc, valid=knn_valid)
         self.__dict__["_shift_ref_cache"] = None
         self.embedding_ = Y.detach().cpu().numpy().astype(np.float32)
-        self._X_ref = None if X_t is None else X_t.detach().cpu()
+        if getattr(X_t, "is_sparse_ref", False):
+            self._X_ref_sparse = X_t
+            self._X_ref = None
+        else:
+            self._X_ref_sparse = None
+            self._X_ref = None if X_t is None else X_t.detach().cpu()
         self._Y_ref = Y.detach().cpu()
         self._ivf_centroids = None if ivf_centroids is None else ivf_centroids.detach().cpu()
         self._ivf_assign = None if ivf_assign is None else ivf_assign.detach().cpu()
@@ -2177,6 +2321,8 @@ class MERIDIAN:
 
     def _query_device(self, n_queries: int = 0) -> xp.device:
         """The device of transform(): the CPU if the GPU has no room for the reference, which may be every fitted row."""
+        if getattr(self, "_X_ref_sparse", None) is not None:
+            return xp.device("cpu")
         want = get_device(self.device_str)
         dev = self._every_row_device() if getattr(self, "_every_row", False) else want
         if dev != want:
@@ -2238,7 +2384,7 @@ class MERIDIAN:
             else:
                 reference = transfer_reference(self._X_ref, dev)
         else:
-            reference = None if self._X_ref is None else self._X_ref.to(dev)
+            reference = getattr(self, "_X_ref_sparse", None) if self._X_ref is None else self._X_ref.to(dev)
         st = {
             "dev": dev,
             "X_ref": reference,
@@ -2339,13 +2485,15 @@ class MERIDIAN:
                 out_e["in_dist_support"] = np.zeros(M, dtype=bool)
                 out_e["distortion_kl"] = np.full(M, np.nan, dtype=np.float32)
             return out_e
+        sp_ref = getattr(self, "_X_ref_sparse", None)
+        ref_d = sp_ref.shape[1] if sp_ref is not None else self._X_ref.shape[1]
         if is_sp or is_backed:
             if len(X_new.shape) != 2:
                 raise ValueError(f"Expected 2D matrix (M, D), got shape {X_new.shape}")
             _validate_real_dtype(X_new, "X_new")
-            if X_new.shape[1] != self._X_ref.shape[1]:
-                raise ValueError(f"Expected {self._X_ref.shape[1]} features, got {X_new.shape[1]}")
-            if getattr(self, "_is_atlas", False):
+            if X_new.shape[1] != ref_d:
+                raise ValueError(f"Expected {ref_d} features, got {X_new.shape[1]}")
+            if sp_ref is None and getattr(self, "_is_atlas", False):
                 from .megascale import project_atlas
                 return project_atlas(
                     self,
@@ -2354,19 +2502,45 @@ class MERIDIAN:
                     compute_ift=compute_ift,
                     diagnostics=return_diagnostics,
                 )
-            X_src = X_new.tocsr() if is_sp else X_new
+            X_src = X_new.tocsr() if is_sp else (_materialize_backed(X_new) if sp_ref is not None else X_new)
             M, D = int(X_src.shape[0]), int(X_src.shape[1])
         else:
             X_src = np.asarray(X_new)
             if X_src.ndim != 2:
                 raise ValueError(f"Expected 2D array (M, D), got shape {X_src.shape}")
             _validate_real_dtype(X_src, "X_new")
-            if X_src.shape[1] != self._X_ref.shape[1]:
-                raise ValueError(f"Expected {self._X_ref.shape[1]} features, got {X_src.shape[1]}")
-            if getattr(self, "_is_atlas", False):
+            if X_src.shape[1] != ref_d:
+                raise ValueError(f"Expected {ref_d} features, got {X_src.shape[1]}")
+            if sp_ref is None and getattr(self, "_is_atlas", False):
                 from .megascale import project_atlas
                 return project_atlas(self, X_src, n_newton=n_newton, compute_ift=compute_ift, diagnostics=return_diagnostics)
             M, D = int(X_src.shape[0]), int(X_src.shape[1])
+
+        if sp_ref is not None:
+            from ._sparse_knn import SparseNormalizedCSR, sparse_knn
+            run_dev = xp.device("cpu")
+            xp.require_backend(run_dev)
+            st = self._get_dev_state(run_dev)
+            k = getattr(self, "_k_eff", min(self.n_neighbors, len(sp_ref)))
+            n_probe_eff = getattr(self, "_n_probe_eff", self.n_probe)
+            if M == 0:
+                from scipy import sparse as _sp
+                empty_q = SparseNormalizedCSR.from_query(
+                    _sp.csr_matrix((0, sp_ref.full_dim), dtype=np.float32), sp_ref
+                )
+                empty_idx = xp.empty((0, k), device=run_dev, dtype=xp.long)
+                empty_d = xp.empty((0, k), device=run_dev, dtype=xp.float32)
+                out = self._place_neighbors(empty_q, empty_idx, empty_d, st, n_newton, compute_ift,
+                                            return_diagnostics, chunk_size=chunk_size)
+                return {name: value.cpu().numpy() for name, value in out.items()}
+            Q_sp = SparseNormalizedCSR.from_query(X_src, sp_ref)
+            q_idx, q_dists = sparse_knn(
+                Q_sp, sp_ref, k=k, ivf_centroids=st["ivf_c"], ivf_assign=st["ivf_a"],
+                n_probe=n_probe_eff, exclude_self=False, dev=run_dev,
+            )
+            out = self._place_neighbors(Q_sp, q_idx, q_dists, st, n_newton, compute_ift,
+                                        return_diagnostics, chunk_size=chunk_size)
+            return {name: value.cpu().numpy() for name, value in out.items()}
 
         def _run_on(run_dev: xp.device) -> dict[str, np.ndarray]:
             st = self._get_dev_state(run_dev)
@@ -2522,6 +2696,71 @@ class MERIDIAN:
 
     def transform(self, X_new) -> np.ndarray:
         return self.transform_with_diagnostics(X_new, compute_ift=False, return_diagnostics=False)["Y"]
+
+    def calibrate_novelty(self, X_cal, n_newton: int = 10, chunk_size: int = 4096) -> "MERIDIAN":
+        """Calibrate split-conformal novelty p-values on a held-out exchangeable calibration set.
+
+        Scores ``X_cal`` via :meth:`transform_with_diagnostics` and stores sorted float64
+        calibration novelty scores in ``self._conformal_cal_novelty_`` (persisted cleanly
+        across :meth:`save` / :meth:`load` with zero effect on existing embeddings).
+        """
+        if not hasattr(self, "embedding_"):
+            raise ValueError("MERIDIAN model must be fitted before calling calibrate_novelty().")
+        diag = self.transform_with_diagnostics(
+            X_cal, n_newton=n_newton, compute_ift=False, return_diagnostics=True, chunk_size=chunk_size
+        )
+        cal_scores = np.asarray(diag["novelty"], dtype=np.float64)
+        if cal_scores.ndim != 1 or cal_scores.size < 1:
+            raise ValueError("X_cal must contain at least 1 calibration observation.")
+        if not np.isfinite(cal_scores).all():
+            raise ValueError("Calibration novelty scores must be finite.")
+        self._conformal_cal_novelty_ = np.sort(cal_scores)
+        return self
+
+    def novelty_pvalues(
+        self,
+        X_query,
+        X_cal=None,
+        *,
+        alpha: float = 0.10,
+        n_newton: int = 10,
+        chunk_size: int = 4096,
+    ) -> dict[str, Any]:
+        """Project ``X_query`` and return split-conformal novelty p-values and BH FDR calls.
+
+        Uses ``X_cal`` if supplied (without mutating ``self``), otherwise the sorted calibration
+        scores stored by :meth:`calibrate_novelty`. Raises ``ValueError`` if neither is available.
+        """
+        from ._conformal import conformal_novelty_pvalues
+
+        if not hasattr(self, "embedding_"):
+            raise ValueError("MERIDIAN model must be fitted before calling novelty_pvalues().")
+        if X_cal is not None:
+            cal_diag = self.transform_with_diagnostics(
+                X_cal, n_newton=n_newton, compute_ift=False, return_diagnostics=True, chunk_size=chunk_size
+            )
+            cal_scores = np.asarray(cal_diag["novelty"], dtype=np.float64)
+        else:
+            cal_scores = getattr(self, "_conformal_cal_novelty_", None)
+            if cal_scores is None:
+                raise ValueError(
+                    "Model has no novelty calibration scores; call calibrate_novelty(X_cal) or pass X_cal=."
+                )
+        diag = self.transform_with_diagnostics(
+            X_query, n_newton=n_newton, compute_ift=False, return_diagnostics=True, chunk_size=chunk_size
+        )
+        conf = conformal_novelty_pvalues(diag["novelty"], cal_scores, alpha=alpha)
+        return {
+            "embedding": diag["Y"],
+            "novelty": diag["novelty"],
+            "p_values": conf["p_values"],
+            "q_values": conf["q_values"],
+            "is_novel": conf["is_novel"],
+            "in_dist_support": diag["in_dist_support"],
+            "distortion_kl": diag["distortion_kl"],
+            "alpha": conf["alpha"],
+            "n_cal": conf["n_cal"],
+        }
 
     def save(self, path: str) -> None:
         state = {k: v for k, v in self.__dict__.items() if k != "_dev_cache"}

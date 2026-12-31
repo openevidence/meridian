@@ -338,6 +338,29 @@ def refine(x, y, k, steps, device, mean, scale, metric="euclidean", w_iso=None):
         groups_per_batch = max(1, min(hw_groups, mem_groups))
     limit = groups_per_batch * size
 
+    # When streaming wide sparse CSR (d_in > size), each chart of `size` rows spans a subspace
+    # of dimension <= size; exact isometric Gram projection via sparse (size, size) SpMM preserves
+    # all pairwise distances identically while eliminating (size, D) dense allocation & O(size^2*D) work!
+    use_sp_gram = bool(is_sp and d_in > size and metric in ("euclidean", "cosine"))
+    inv_scale_f = 1.0 / float(scale) if (scale is not None and float(scale) > 0.0) else 1.0
+
+    def _gather_sp_gram_group(ids_g: np.ndarray) -> xp.Tensor:
+        U = x_src[ids_g].astype(np.float64, copy=False)
+        G = (U @ U.T).toarray()
+        if metric == "cosine":
+            nr = np.sqrt(np.maximum(np.diag(G), 0.0))
+            inv_nr = np.where(nr > 1e-12, 1.0 / np.maximum(nr, 1e-12), 0.0)
+            G = G * (inv_nr[:, None] * inv_nr[None, :])
+        else:
+            G *= (inv_scale_f * inv_scale_f)
+        rm = G.mean(axis=1, keepdims=True)
+        Gc = G - rm - rm.T + G.mean()
+        Gc = 0.5 * (Gc + Gc.T)
+        ev, evec = np.linalg.eigh(Gc)
+        ev = np.maximum(ev, 0.0)
+        Z = (evec * np.sqrt(ev)[None, :]).astype(np.float32, copy=False)
+        return xp.from_numpy(np.ascontiguousarray(Z))
+
     def _gather_feats(ids_t: xp.Tensor) -> xp.Tensor:
         if is_sp:
             return xp.from_numpy(x_src[ids_t.numpy()].toarray())
@@ -346,17 +369,30 @@ def refine(x, y, k, steps, device, mean, scale, metric="euclidean", w_iso=None):
         return xp.from_numpy(np.ascontiguousarray(x_src[ids_t.numpy()]))
 
     full = (n // size) * size
-    for start in range(0, full, limit):
-        ids = order[start:min(start + limit, full)]
-        feats = _gather_feats(ids)
-        coords = host_y.index_select(0, ids)
-        refined = _refine_group(feats, coords, shift, scale, k, steps, size, rotations, device, metric, w_iso=w_iso)
-        out.index_copy_(0, ids, refined)
-    if full < n:
-        ids = order[-size:]
-        feats = _gather_feats(ids)
-        tail = _refine_group(feats, host_y[ids], shift, scale, k, steps, size, rotations, device, metric, w_iso=w_iso)
-        out[order[full:]] = tail[full - n:]
+    if use_sp_gram:
+        for start in range(0, full, size):
+            ids = order[start:start + size]
+            feats = _gather_sp_gram_group(ids.numpy())
+            coords = host_y.index_select(0, ids)
+            refined = _refine_group(feats, coords, None, 1.0, k, steps, size, rotations, device, "euclidean", w_iso=w_iso)
+            out.index_copy_(0, ids, refined)
+        if full < n:
+            ids = order[-size:]
+            feats = _gather_sp_gram_group(ids.numpy())
+            tail = _refine_group(feats, host_y[ids], None, 1.0, k, steps, size, rotations, device, "euclidean", w_iso=w_iso)
+            out[order[full:]] = tail[full - n:]
+    else:
+        for start in range(0, full, limit):
+            ids = order[start:min(start + limit, full)]
+            feats = _gather_feats(ids)
+            coords = host_y.index_select(0, ids)
+            refined = _refine_group(feats, coords, shift, scale, k, steps, size, rotations, device, metric, w_iso=w_iso)
+            out.index_copy_(0, ids, refined)
+        if full < n:
+            ids = order[-size:]
+            feats = _gather_feats(ids)
+            tail = _refine_group(feats, host_y[ids], shift, scale, k, steps, size, rotations, device, metric, w_iso=w_iso)
+            out[order[full:]] = tail[full - n:]
     return out.numpy()
 
 

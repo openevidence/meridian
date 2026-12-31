@@ -644,11 +644,11 @@ def test_sparse_csr_megascale_and_wide_streaming():
     rng = np.random.default_rng(101)
     # 600 x 1000 sparse CSR (> atlas_size=120) — previously raised ValueError!
     centers = rng.normal(0.0, 2.0, size=(5, 1000)).astype(np.float32)
-    centers[np.abs(centers) < 1.5] = 0.0
+    centers[np.abs(centers) < 2.2] = 0.0
     rows = []
     for c in range(5):
         blk = centers[c] + 0.3 * rng.normal(size=(120, 1000)).astype(np.float32)
-        blk[np.abs(blk) < 1.2] = 0.0
+        blk[np.abs(blk) < 1.8] = 0.0
         rows.append(sparse.csr_matrix(blk))
     X_sp = sparse.vstack(rows).tocsr()
 
@@ -657,7 +657,7 @@ def test_sparse_csr_megascale_and_wide_streaming():
         m = MERIDIAN(atlas_size=120, n_epochs=60, seed=42, device="cpu")
         m = fit_meridian_megascale(m, X_sp, atlas_size=120) if landmarks else m.fit(X_sp)
         assert m.embedding_.shape == (600, 2) and np.isfinite(m.embedding_).all()
-        assert m._is_atlas is landmarks and len(m._X_ref) == (120 if landmarks else 600)
+        assert m._is_atlas is landmarks and m._n_ref == (120 if landmarks else 600)
         Y_q = m.transform(X_sp[:40])
         assert Y_q.shape == (40, 2) and np.isfinite(Y_q).all()
 

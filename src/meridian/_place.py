@@ -303,7 +303,10 @@ class FinishedMap:
             compile_ahead(self.Y.get_device(), [(s, False) for s in kernel_sources(len(Y), k, Y.shape[1])])
         self.tree = MapTree(self.Y)
         self.radius2 = self.tree.radius2(k)
-        self.largest = max(abs(float(v)) for v in X.aminmax()) if X is not None and X.numel() else 0.0
+        if X is not None and getattr(X, "is_sparse_ref", False):
+            self.largest = float(X.max_abs_entry())
+        else:
+            self.largest = max(abs(float(v)) for v in X.aminmax()) if X is not None and X.numel() else 0.0
 
     @xp.no_grad()
     def place(self, x: xp.Tensor | None, idx: xp.Tensor, d: xp.Tensor, steps: int, *, gram: bool = False,
@@ -318,10 +321,14 @@ class FinishedMap:
         if not M:
             return out, None
         near, X = Y.new_empty(M), self.X
+        is_sp_chart = bool(x is not None and X is not None and getattr(X, "is_sparse_ref", False) and getattr(x, "is_sparse_ref", False))
         chart = x is not None and X is not None and x.shape[1] > 0
         idx = idx.long().contiguous()
         if chart:
-            x, batch_max = x.contiguous(), x.abs().amax(1)
+            if is_sp_chart:
+                batch_max = xp.as_tensor(x.row_max_abs(), device=Y.device, dtype=Y.dtype)
+            else:
+                x, batch_max = x.contiguous(), x.abs().amax(1)
             reach = None if batch else (batch_max + self.largest).clamp_(1e-30)
         _run(b"climb", k, dim, (Y, self.radius2, self.spacing, self.listed, idx, d.contiguous(), out, origin, copy, near),
              (M, len(X) if chart else 0, k, dim, steps, 0 if chart else steps, float(k)))
@@ -349,6 +356,18 @@ class FinishedMap:
             weight = self._weights(out[s], ids_s)
             args = weight, reach_s, scale_x_s, near[s], Y, ids_s, origin[s], copy[s], out[s], None if slope is None else slope[s]
             shape = len(weight), rows, dim
+            if is_sp_chart:
+                prods_np = X.chart_products(
+                    x,
+                    ids_s.cpu().numpy(),
+                    weight.cpu().numpy(),
+                    reach_s.cpu().numpy(),
+                    a,
+                    scale_x_s.cpu().numpy(),
+                )
+                prods_t = xp.as_tensor(prods_np, device=Y.device, dtype=Y.dtype)
+                _run(b"chart", rows, dim, (prods_t, *args), shape)
+                continue
             if not Y.is_cuda:
                 from . import _host
                 if _host.run("place_chart", (x, *args, X), (*shape, a)):

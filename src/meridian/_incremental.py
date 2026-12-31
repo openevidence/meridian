@@ -569,6 +569,66 @@ def _partial_fit_frozen(model, X_new, *, atlas_size: int, n_update_epochs: int |
     """Zero-drift append: existing embedding_[:N_old] stays bit-for-bit unchanged."""
     if getattr(model, "_every_row", False):
         return _append_every_row(model, X_new, step=max(model.atlas_size, 4), n_update_epochs=n_update_epochs)
+    sp_ref = getattr(model, "_X_ref_sparse", None)
+    if sp_ref is not None:
+        from scipy import sparse as _sp
+        from ._sparse_knn import SparseNormalizedCSR, sparse_density_tempered_seeding, sparse_knn
+        xp.require_backend(xp.device("cpu"))
+        diag_out = model.transform_with_diagnostics(X_new, compute_ift=False, return_diagnostics=True)
+        Y_new = diag_out["Y"].astype(np.float32, copy=False)
+        M = len(Y_new)
+        model.embedding_ = np.concatenate([model.embedding_, Y_new], axis=0)
+        q_sp = SparseNormalizedCSR.from_query(X_new, sp_ref)
+        cap = max(int(atlas_size), 4)
+        stacked_raw = _sp.vstack([sp_ref.raw_csr_for_stack(), q_sp.raw_csr_for_stack()], format="csr")
+        Y_all = xp.cat([model._Y_ref.cpu(), xp.as_tensor(Y_new, dtype=xp.float32)], dim=0)
+        new_sp = SparseNormalizedCSR.from_csr(
+            stacked_raw, sp_ref.metric, sp_ref.x_mean, sp_ref.x_scale,
+            keep_raw=True, active_cols=sp_ref.active_cols, infer_active=False,
+        )
+        if len(new_sp) > cap:
+            from .megascale import select_rare_preserving_pool_indices
+            model._is_atlas = True
+            rng = np.random.default_rng(model.seed + len(model.embedding_))
+            ivf_c = model._ivf_centroids
+            if ivf_c is None:
+                m_cb = min(model.n_ivf, max(4, len(new_sp) // 2))
+                ivf_c, _, _ = sparse_density_tempered_seeding(new_sp, n_landmarks=m_cb, alpha=model.alpha_seed, seed=model.seed, n_lloyd=1)
+                model._ivf_centroids = ivf_c.cpu()
+            keep_idx, _, _ = select_rare_preserving_pool_indices(new_sp, ivf_c, cap, rng)
+            new_sp = new_sp.select(keep_idx)
+            Y_all = Y_all[xp.as_tensor(keep_idx, dtype=xp.long)]
+        model._X_ref_sparse = new_sp
+        model._X_ref = None
+        model._Y_ref = Y_all.cpu()
+        model._n_ref = len(new_sp)
+        if model._ivf_centroids is not None:
+            C_np = model._ivf_centroids.cpu().numpy()
+            a_all = np.empty(len(new_sp), dtype=np.int64)
+            step = max(256, min(4096, (1 << 23) // max(len(C_np), 1)))
+            c_cache = new_sp.prepare_centroid_cache(C_np)
+            for a0 in range(0, len(new_sp), step):
+                b0 = min(a0 + step, len(new_sp))
+                a_all[a0:b0] = np.argmin(new_sp.dense_sqdist_slice(a0, b0, C_np, cache=c_cache), axis=1)
+            model._ivf_assign = xp.as_tensor(a_all, dtype=xp.long).cpu()
+        if getattr(model, "_macro_centroids", None) is not None:
+            MC_np = model._macro_centroids.cpu().numpy()
+            ma_all = np.empty(len(new_sp), dtype=np.int64)
+            step = max(256, min(4096, (1 << 23) // max(len(MC_np), 1)))
+            mc_cache = new_sp.prepare_centroid_cache(MC_np)
+            for a0 in range(0, len(new_sp), step):
+                b0 = min(a0 + step, len(new_sp))
+                ma_all[a0:b0] = np.argmin(new_sp.dense_sqdist_slice(a0, b0, MC_np, cache=mc_cache), axis=1)
+            model._macro_assign_ref = xp.as_tensor(ma_all, dtype=xp.long).cpu()
+        k = getattr(model, "_k_eff", min(model.n_neighbors, max(1, len(new_sp) - 1)))
+        k_idx, k_d = sparse_knn(
+            new_sp, new_sp, k=k, ivf_centroids=model._ivf_centroids, ivf_assign=model._ivf_assign,
+            n_probe=getattr(model, "_n_probe_eff", model.n_probe), exclude_self=True,
+        )
+        model._ood_state = fit_ood_state(k_idx, k_d)
+        model.__dict__.pop("_conformal_cal_novelty_", None)
+        model._dev_cache = None
+        return model
     metric = validate_metric(getattr(model, "metric", "euclidean"))
     dev = get_device(model.device_str)
     X_new_norm = preprocess_transform(X_new, metric, getattr(model, "_x_mean", None), float(getattr(model, "_x_scale", 1.0)))
@@ -633,13 +693,9 @@ def _partial_fit_frozen(model, X_new, *, atlas_size: int, n_update_epochs: int |
         N_total = len(model.embedding_)
         rng = np.random.default_rng(model.seed + N_total)
 
-        if M > cap:
-            sub_idx = np.sort(rng.choice(M, size=cap, replace=False))
-            X_new_t = xp.as_tensor(X_new_norm[sub_idx], device=dev, dtype=xp.float32)
-            Y_new_t = xp.as_tensor(Y_new[sub_idx], device=dev, dtype=xp.float32)
-        else:
-            X_new_t = xp.as_tensor(X_new_norm, device=dev, dtype=xp.float32)
-            Y_new_t = xp.as_tensor(Y_new, device=dev, dtype=xp.float32)
+        from .megascale import select_rare_preserving_pool_indices
+        X_new_full_t = xp.as_tensor(X_new_norm, device=dev, dtype=xp.float32)
+        Y_new_full_t = xp.as_tensor(Y_new, device=dev, dtype=xp.float32)
 
         w_old_f = getattr(model, "_ref_ht_weights", None)
         n_old_pop = N_total - M
@@ -647,23 +703,20 @@ def _partial_fit_frozen(model, X_new, *, atlas_size: int, n_update_epochs: int |
             w_old_f = np.full(N_ref_old, float(n_old_pop) / max(N_ref_old, 1), dtype=np.float64)
         else:
             w_old_f = np.asarray(w_old_f, dtype=np.float64)
-        w_new_sub = np.full(len(X_new_t), float(M) / max(len(X_new_t), 1), dtype=np.float64)
-        if N_ref_old + len(X_new_t) <= cap:
-            X_ref_all = xp.cat([model._X_ref.to(dev), X_new_t], dim=0)
-            Y_ref_all = xp.cat([model._Y_ref.to(dev), Y_new_t], dim=0)
-            w_ref_new = np.concatenate([w_old_f, w_new_sub])
+        w_new_full = np.ones(M, dtype=np.float64)
+
+        # Evaluate ALL M incoming rows directly alongside the reference (ZERO blind rng.choice pre-truncation!)
+        X_pool = xp.cat([model._X_ref.to(dev), X_new_full_t], dim=0)
+        Y_pool = xp.cat([model._Y_ref.to(dev), Y_new_full_t], dim=0)
+        w_pool = np.concatenate([w_old_f, w_new_full])
+        if len(X_pool) <= cap:
+            X_ref_all = X_pool
+            Y_ref_all = Y_pool
+            w_ref_new = w_pool
         else:
-            # Joint density-tempered exponential-clock selection (same physics as _choose_atlas):
-            # old atlas points and new batch points compete purely by sqrt(cell_population),
-            # and kept atoms inherit exact cell-level population weights summing to N_total.
-            X_pool = xp.cat([model._X_ref.to(dev), X_new_t], dim=0)
-            Y_pool = xp.cat([model._Y_ref.to(dev), Y_new_t], dim=0)
-            w_pool = np.concatenate([w_old_f, w_new_sub])
-            cells_pool = _assign_to_centroids(X_pool, model._ivf_centroids.to(dev)).cpu().numpy()
-            n_cells = len(model._ivf_centroids)
-            counts_pool = np.bincount(cells_pool, minlength=n_cells)
-            times = rng.standard_exponential(len(X_pool)) * np.sqrt(np.maximum(counts_pool[cells_pool], 1))
-            pick = np.sort(np.argpartition(times, cap - 1)[:cap])
+            pick, cells_pool, n_cells = select_rare_preserving_pool_indices(
+                X_pool, model._ivf_centroids.to(dev), cap, rng
+            )
             pick_t = xp.as_tensor(pick, device=dev, dtype=xp.long)
             X_ref_all = X_pool[pick_t]
             Y_ref_all = Y_pool[pick_t]
@@ -1294,6 +1347,67 @@ def _partial_fit_joint(model, X_new, *, n_update_epochs: int | None, atlas_size:
 
     from scipy import sparse
 
+    sp_ref = getattr(model, "_X_ref_sparse", None)
+    if sp_ref is not None:
+        from ._sparse_knn import SparseNormalizedCSR, sparse_density_tempered_seeding
+        xp.require_backend(xp.device("cpu"))
+        X_new_csr = X_new.tocsr() if sparse.issparse(X_new) else sparse.csr_matrix(np.asarray(X_new, dtype=np.float32))
+        cap = max(int(atlas_size), 4)
+        ep = max(10, int(steps or 40))
+        if not getattr(model, "_is_atlas", False) and (N_old + M) <= cap and len(sp_ref) == N_old:
+            X_all_csr = sparse.vstack([sp_ref.raw_csr_for_stack(), X_new_csr.astype(np.float32, copy=False)], format="csr")
+            model._fit_reference(X_all_csr, atlas=False, all_rows=False, n_epochs=ep)
+            Y_refit = model.embedding_.astype(np.float64)
+            Y_warm = np.concatenate([Y_old, Y_new_init], axis=0).astype(np.float64)
+            c_r, c_w = Y_refit.mean(axis=0), Y_warm.mean(axis=0)
+            U, _, Vt = np.linalg.svd((Y_refit - c_r).T @ (Y_warm - c_w), full_matrices=False)
+            R_mat = U @ Vt
+            Y_aligned = ((Y_refit - c_r) @ R_mat + c_w).astype(np.float32)
+            model.embedding_ = Y_aligned
+            model._Y_ref = xp.as_tensor(Y_aligned, dtype=xp.float32)
+            if getattr(model, "_Z_ref", None) is not None:
+                Z_r = model._Z_ref.detach().cpu().numpy().astype(np.float64)
+                model._Z_ref = xp.as_tensor(((Z_r - c_r) @ R_mat + c_w).astype(np.float32), dtype=xp.float32)
+            model._dev_cache = None
+            model.__dict__.pop("_conformal_cal_novelty_", None)
+            return model
+
+        Y_ref_prev = model._Y_ref.detach().cpu().numpy().astype(np.float64, copy=True)
+        stacked_raw = sparse.vstack([sp_ref.raw_csr_for_stack(), X_new_csr.astype(np.float32, copy=False)], format="csr")
+        if stacked_raw.shape[0] > cap:
+            from .megascale import select_rare_preserving_pool_indices
+            comb_sp = SparseNormalizedCSR.from_csr(
+                stacked_raw, sp_ref.metric, sp_ref.x_mean, sp_ref.x_scale,
+                keep_raw=True, active_cols=sp_ref.active_cols, infer_active=False,
+            )
+            ivf_c = model._ivf_centroids
+            if ivf_c is None:
+                m_cb = min(model.n_ivf, max(4, len(comb_sp) // 2))
+                ivf_c, _, _ = sparse_density_tempered_seeding(comb_sp, n_landmarks=m_cb, alpha=model.alpha_seed, seed=model.seed, n_lloyd=1)
+            rng = np.random.default_rng(model.seed + N_old + M)
+            keep_idx, _, _ = select_rare_preserving_pool_indices(comb_sp, ivf_c, cap, rng)
+            pool_csr = stacked_raw[keep_idx].tocsr()
+            Y_pool_warm = np.concatenate([Y_ref_prev, Y_new_init.astype(np.float64)], axis=0)[keep_idx]
+        else:
+            pool_csr = stacked_raw
+            Y_pool_warm = np.concatenate([Y_ref_prev, Y_new_init.astype(np.float64)], axis=0)
+        model._fit_reference(pool_csr, atlas=True, all_rows=False, n_epochs=ep)
+        Y_new_atlas = model._Y_ref.detach().cpu().numpy().astype(np.float64)
+        c_a, c_w = Y_new_atlas.mean(axis=0), Y_pool_warm.mean(axis=0)
+        U, _, Vt = np.linalg.svd((Y_new_atlas - c_a).T @ (Y_pool_warm - c_w), full_matrices=False)
+        R_mat = U @ Vt
+        Y_atlas_al = ((Y_new_atlas - c_a) @ R_mat + c_w).astype(np.float32)
+        model._Y_ref = xp.as_tensor(Y_atlas_al, dtype=xp.float32)
+        if getattr(model, "_Z_ref", None) is not None:
+            Z_a = model._Z_ref.detach().cpu().numpy().astype(np.float64)
+            model._Z_ref = xp.as_tensor(((Z_a - c_a) @ R_mat + c_w).astype(np.float32), dtype=xp.float32)
+        model._is_atlas = True
+        model._dev_cache = None
+        Y_new_proj = model.transform(X_new).astype(np.float32, copy=False)
+        model.embedding_ = np.concatenate([Y_old.astype(np.float32, copy=False), Y_new_proj], axis=0)
+        model.__dict__.pop("_conformal_cal_novelty_", None)
+        return model
+
     # Reconstruct old reference features in raw/metric-consistent space
     if metric == "euclidean":
         x_mean = getattr(model, "_x_mean", None)
@@ -1428,19 +1542,21 @@ def partial_fit_meridian(
     if not hasattr(model, "embedding_"):
         return model.fit(X_new)
 
+    sp_ref = getattr(model, "_X_ref_sparse", None)
+    ref_d = sp_ref.shape[1] if sp_ref is not None else model._X_ref.shape[1]
     if sparse.issparse(X_new):
         if X_new.ndim != 2:
             raise ValueError(f"Expected 2D matrix (M, D), got shape {X_new.shape}")
-        if X_new.shape[1] != model._X_ref.shape[1]:
-            raise ValueError(f"Expected {model._X_ref.shape[1]} features, got {X_new.shape[1]}")
+        if X_new.shape[1] != ref_d:
+            raise ValueError(f"Expected {ref_d} features, got {X_new.shape[1]}")
         if X_new.shape[0] == 0:
             return model
     else:
         X_arr = np.asarray(X_new)
         if X_arr.ndim != 2:
             raise ValueError(f"Expected 2D array (M, D), got shape {X_arr.shape}")
-        if X_arr.shape[1] != model._X_ref.shape[1]:
-            raise ValueError(f"Expected {model._X_ref.shape[1]} features, got {X_arr.shape[1]}")
+        if X_arr.shape[1] != ref_d:
+            raise ValueError(f"Expected {ref_d} features, got {X_arr.shape[1]}")
         if len(X_arr) == 0:
             return model
 
@@ -1453,4 +1569,5 @@ def partial_fit_meridian(
         _partial_fit_joint(model, X_new, n_update_epochs=n_update_epochs, atlas_size=cap)
     if atlas_size is not None and getattr(model, "_every_row", False) and len(model._X_ref) > cap:
         model._keep_landmarks(cap, X_new.shape[0] if sparse.issparse(X_new) else len(X_arr))                # the caller wants a smaller reference; the map stays as it is
+    model.__dict__.pop("_conformal_cal_novelty_", None)
     return model

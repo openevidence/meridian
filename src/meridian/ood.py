@@ -1,6 +1,7 @@
 """Reference-calibrated novelty and local projection, shared by both fit sizes."""
 from __future__ import annotations
 import math
+import numpy as np
 from . import _arrays as xp
 
 from ._place import FinishedMap
@@ -459,7 +460,11 @@ def place_queries_with_diagnostics(
     dim = X_q.shape[1] if X_q is not None else 1
     out_dim = dev_state["Y_ref"].shape[1]
     dev = q_dists.device
-    has_features = X_q is not None and dev_state.get("X_ref") is not None
+    is_sp_q = bool(X_q is not None and getattr(X_q, "is_sparse_ref", False))
+    x_ref_obj = dev_state.get("X_ref")
+    is_sp_ref = bool(x_ref_obj is not None and getattr(x_ref_obj, "is_sparse_ref", False))
+    has_features = X_q is not None and x_ref_obj is not None
+    landmarks = bool(landmarks and has_features and not is_sp_ref)
     result = {"Y": q_dists.new_empty(n, out_dim)}
     if return_diagnostics:
         for key in ("novelty", "in_dist_support", "distortion_kl"):
@@ -479,10 +484,22 @@ def place_queries_with_diagnostics(
         chunk_size = min(chunk_size, max(1, (1 << 24) // len(dev_state["Z_ref"])))
     for start in range(0, n, chunk_size):
         sl = slice(start, start + chunk_size)
-        x = X_q[sl] if X_q is not None else None
+        x = (X_q.slice_rows(sl) if is_sp_q else X_q[sl]) if X_q is not None else None
         idx, d = q_idx[sl], q_dists[sl]
         v_sl = q_valid[sl] if q_valid is not None else None
-        if x is not None and isinstance(dev_state.get("X_ref"), xp.Tensor) and v_sl is None and x.shape[1] > 0 and d.shape[1] > 0:
+        if x is not None and is_sp_q and is_sp_ref and v_sl is None and x.shape[1] > 0 and d.shape[1] > 0:
+            q_norm_np = np.sqrt(np.maximum(x.sq_raw, 0.0))
+            tol_np = q_norm_np * math.sqrt(4.0 * (dim + 2) * float(np.finfo(np.float32).eps))
+            d_np = d.cpu().numpy()
+            cand_np = (d_np > 0.0) & (d_np <= tol_np[:, None]) & np.isfinite(q_norm_np)[:, None]
+            if bool(cand_np.any()):
+                r_c, c_c = np.nonzero(cand_np)
+                ref_ids_np = idx.cpu().numpy()[r_c, c_c]
+                hits_np = x_ref_obj.exact_match_mask(x, r_c, ref_ids_np)
+                if bool(hits_np.any()):
+                    d = d.clone()
+                    d[xp.as_tensor(r_c[hits_np], device=dev, dtype=xp.long), xp.as_tensor(c_c[hits_np], device=dev, dtype=xp.long)] = 0.0
+        elif x is not None and isinstance(dev_state.get("X_ref"), xp.Tensor) and v_sl is None and x.shape[1] > 0 and d.shape[1] > 0:
             # Guard against float32 ||a||^2 + ||b||^2 - 2 a.b cancellation on exact matches
             # across all k retrieved neighbors (preserves duplicate-row symmetry and catches
             # exact self-matches displaced past column 0 by rounding). Gate by the IEEE-754
@@ -538,7 +555,13 @@ def place_queries_with_diagnostics(
         if return_diagnostics:
             result["novelty"][sl], result["in_dist_support"][sl] = score_ood(idx, d, ood_dev_state, valid=v_sl)
             if x is not None and dev_state.get("mac_c") is not None:
-                result["distortion_kl"][sl] = _distortion(x, result["Y"][sl], dev_state, med_d_macro, R0)
+                if is_sp_q:
+                    mac_np = dev_state["mac_c"].detach().cpu().numpy()
+                    d_mac_np = np.sqrt(np.maximum(x.dense_sqdist_slice(0, len(x), mac_np), 0.0))
+                    d_mac_t = xp.as_tensor(d_mac_np, device=dev, dtype=result["Y"].dtype)
+                    result["distortion_kl"][sl] = _distortion(d_mac_t, result["Y"][sl], dev_state, med_d_macro, R0, distances=True)
+                else:
+                    result["distortion_kl"][sl] = _distortion(x, result["Y"][sl], dev_state, med_d_macro, R0)
             elif dev_state.get("D_macro") is not None and dev_state.get("macro_assign") is not None:
                 # Triangle bound from nearest reference patch to every landmark
                 p_near = dev_state["macro_assign"][idx.gather(1, near_col[:, None]).squeeze(1)]

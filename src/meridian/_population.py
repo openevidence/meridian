@@ -66,6 +66,9 @@ def compute_patch_moments_x(
     chunk: int = _TILE_ROWS,
 ) -> tuple[xp.Tensor, xp.Tensor, xp.Tensor]:
     """Pivot-centered (cancellation-free) float64 unweighted patch moments (z, v, q)."""
+    if getattr(X_t, "is_sparse_ref", False):
+        from ._sparse_knn import compute_patch_moments_sparse
+        return compute_patch_moments_sparse(X_t, lm_idx, B_vals, L, dev=lm_idx.device)
     N, D = int(X_t.shape[0]), int(X_t.shape[1])
     dev = X_t.device
     if N == 0 or L == 0:
@@ -235,30 +238,40 @@ def _build_single_target(
         buf_col = d_star_col
     else:
         buf_col = xp.empty((L, N), device=dev, dtype=xp.float32)
-        z_f = z_x.float()
-        v_f = (v_x * float(t_var)).float()
-        small = (N * L) <= _EXACT_SORT_LIMIT
-        if not small:
-            mu_0 = z_f.mean(dim=0, keepdim=True)
-            z_c = (z_f - mu_0).contiguous()
-            z2_v = (z_c * z_c).sum(dim=1) + v_f
+        is_sp_ref = getattr(X_t, "is_sparse_ref", False)
+        if is_sp_ref:
+            z_np = z_x.detach().cpu().numpy().astype(np.float32, copy=False)
+            z_sp_cache = X_t.prepare_centroid_cache(z_np)
+            v_np = (v_x * float(t_var)).detach().cpu().numpy()
+        else:
+            z_f = z_x.float()
+            v_f = (v_x * float(t_var)).float()
+            small = (N * L) <= _EXACT_SORT_LIMIT
+            if not small:
+                mu_0 = z_f.mean(dim=0, keepdim=True)
+                z_c = (z_f - mu_0).contiguous()
+                z2_v = (z_c * z_c).sum(dim=1) + v_f
         K = int(idx_l.shape[1])
         for a in range(0, N, chunk):
             b = min(a + chunk, N)
-            xb = X_t[a:b]
-            if small:
-                A = xp.cdist(xb.double(), z_x, compute_mode="donot_use_mm_for_euclid_dist")
-                A = A.square().add_(v_x * float(t_var)).clamp_min(0.0).sqrt()
+            if is_sp_ref:
+                d2_sp = X_t.dense_sqdist_slice(a, b, z_np, cache=z_sp_cache) + v_np[None, :]
+                A = xp.as_tensor(np.sqrt(np.maximum(d2_sp, 0.0)).astype(np.float32), device=dev, dtype=xp.float32)
             else:
-                xc = xb.float() - mu_0
-                x2 = (xc * xc).sum(dim=1, keepdim=True)
-                if xb.device.type == "cpu":
-                    from ._host.ops import mm_bt
-                    ac = mm_bt(xc, z_c)
+                xb = X_t[a:b]
+                if small:
+                    A = xp.cdist(xb.double(), z_x, compute_mode="donot_use_mm_for_euclid_dist")
+                    A = A.square().add_(v_x * float(t_var)).clamp_min(0.0).sqrt()
                 else:
-                    ac = xc @ z_c.T
-                A = (x2 + z2_v.unsqueeze(0) - 2.0 * ac).clamp_min(0.0).sqrt()
-                del ac, xc, x2
+                    xc = xb.float() - mu_0
+                    x2 = (xc * xc).sum(dim=1, keepdim=True)
+                    if xb.device.type == "cpu":
+                        from ._host.ops import mm_bt
+                        ac = mm_bt(xc, z_c)
+                    else:
+                        ac = xc @ z_c.T
+                    A = (x2 + z2_v.unsqueeze(0) - 2.0 * ac).clamp_min(0.0).sqrt()
+                    del ac, xc, x2
             if has_geo and d2_pt is not None and a_cond is not None and alpha_pt is not None:
                 G = xp.zeros((b - a, L), device=dev, dtype=xp.float64)
                 ib = idx_l[a:b]
@@ -744,7 +757,12 @@ def build_population_state(
         raw_levels = [{"n_comp": 1, "cp": None, "cl": None, "comp_w": None, "pt_w": None}]
 
     d_star_shared: xp.Tensor | None = None
-    if len(raw_levels) > 1 and (N * L) <= 4_000_000 and not (alpha_pt is not None and D_init is not None):
+    if (
+        len(raw_levels) > 1
+        and (N * L) <= 4_000_000
+        and not (alpha_pt is not None and D_init is not None)
+        and not getattr(X_t, "is_sparse_ref", False)
+    ):
         dev_x = X_t.device
         d_star_shared = xp.empty((L, N), device=dev_x, dtype=xp.float32)
         z_f = z_x.float()

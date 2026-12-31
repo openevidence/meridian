@@ -147,24 +147,35 @@ def preprocess_fit_stats(X, metric: str, chunk_bytes: int = 1 << 26) -> tuple[np
 
     if is_sp:
         X_csr = X if X.format == "csr" else X.tocsr()
-        col_sum = np.zeros(D, dtype=np.float64)
+        if not X_csr.has_canonical_format:
+            X_csr = X_csr.copy()
+            X_csr.sum_duplicates()
+            X_csr.sort_indices()
         nnz = int(X_csr.nnz)
+        if nnz > 0 and not np.isfinite(X_csr.data).all():
+            raise ValueError("Input X contains NaN or Inf values; clean or impute before calling fit().")
+        col_sum = np.zeros(D, dtype=np.float64)
+        col_nnz = np.zeros(D, dtype=np.int64)
         step_nnz = max(1, chunk_bytes // 16)
         for p in range(0, nnz, step_nnz):
             q = min(p + step_nnz, nnz)
+            idx_pq = X_csr.indices[p:q]
             col_sum += np.bincount(
-                X_csr.indices[p:q],
+                idx_pq,
                 weights=np.asarray(X_csr.data[p:q], dtype=np.float64),
                 minlength=D,
             )
+            col_nnz += np.bincount(idx_pq, minlength=D)
         x_mean = col_sum / float(N)
-        # Shifted row-norm RMS scale: sqrt(mean_i ||x_i - x_mean||_2^2), invariant to zero-column padding.
-        sq_sum = 0.0
-        step = max(256, chunk_bytes // max(D * 8, 1))
-        for a in range(0, N, step):
-            blk = X_csr[a:a + step].toarray().astype(np.float64, copy=False)
-            blk -= x_mean[None, :]
-            sq_sum += float(np.sum(blk * blk))
+        # Exact cancellation-free O(nnz + D) sum of squared deviations (both terms >= 0, zero .toarray()!):
+        # sum_{i,j} (x_ij - mu_j)^2 = sum_{(i,j) in nz} (x_ij - mu_j)^2 + sum_j (N - nnz_j) * mu_j^2.
+        sq_nz = 0.0
+        for p in range(0, nnz, step_nnz):
+            q = min(p + step_nnz, nnz)
+            diff = np.asarray(X_csr.data[p:q], dtype=np.float64) - x_mean[X_csr.indices[p:q]]
+            sq_nz += float(np.dot(diff, diff))
+        zero_cnt = (N - col_nnz).astype(np.float64)
+        sq_sum = sq_nz + float(np.dot(zero_cnt, x_mean * x_mean))
         x_scale = math.sqrt(max(sq_sum / float(N), 0.0))
         if not math.isfinite(x_scale) or x_scale == 0.0:
             x_scale = 1.0

@@ -662,6 +662,7 @@ def compute_developable_macro_metric(
     _batch_budget: int | None = None,
     min_fragment: int = 4,
     on_device: bool = False,
+    apply_1d_guards: bool | None = None,
 ) -> tuple[xp.Tensor, float, dict]:
     """Return (D_macro, alpha_geo, diag) for the macro-landmark graph.
 
@@ -678,8 +679,23 @@ def compute_developable_macro_metric(
     """
     dev = centroids.device
     dtype = centroids.dtype
-    C0_t = centroids.detach().to(xp.float64)
-    M0 = int(C0_t.shape[0])
+    M0 = int(centroids.shape[0])
+    if X is None and M0 >= 2 and int(centroids.shape[1]) > M0:
+        # Exact isometric embedding of M0 centroids in R^D (D > M0) into R^{<=M0} via centered Gram eigendecomposition:
+        # C_iso @ C_iso.T == C_c @ C_c.T identically -> preserves all distances, angles, and local tangent SVDs exactly!
+        with xp.no_grad():
+            c64 = centroids.detach().to(xp.float64)
+            c_c = c64 - c64.mean(dim=0, keepdim=True)
+            G = c_c @ c_c.T
+            G = 0.5 * (G + G.T)
+            evals, evecs = xp.linalg.eigh(G)
+            pos = evals > 0.0
+            if bool(pos.any().item()):
+                C0_t = (evecs[:, pos] * xp.sqrt(evals[pos]).unsqueeze(0)).contiguous()
+            else:
+                C0_t = xp.zeros((M0, 1), device=dev, dtype=xp.float64)
+    else:
+        C0_t = centroids.detach().to(xp.float64)
     m0 = np.maximum(mass.detach().cpu().double().numpy(), 1.0)
     if dev.type == "cuda":
         D_amb0_t = _pairdist_t(C0_t)
@@ -697,6 +713,7 @@ def compute_developable_macro_metric(
     mu_u, mu_v = (None, None) if on_device else _mutual_edges(knn_idx)
     asg0 = assign.detach().cpu().numpy().astype(np.int64)
     has_X = X is not None
+    use_1d_guards = has_X if apply_1d_guards is None else bool(apply_1d_guards)
     w_pt = mass_pt.detach().cpu().double().numpy() if mass_pt is not None else None
     did_split = False
 
@@ -788,7 +805,7 @@ def compute_developable_macro_metric(
     sizes = np.bincount(labels, minlength=n_comp)
     edges = np.bincount(labels[u_e], minlength=n_comp)
     used = sizes >= 6
-    if has_X:
+    if use_1d_guards:
         used &= edges >= sizes
     offsets = np.r_[0, np.cumsum(sizes)]
     order = np.argsort(labels, kind="stable")
@@ -880,7 +897,7 @@ def compute_developable_macro_metric(
         g_norm2 = max(float(np.sum(g_u * g_u)), 1e-12)
         e_bend = math.sqrt(float(np.sum((g_u - da_u) ** 2)) / g_norm2)
 
-        if has_X:
+        if use_1d_guards:
             eu_c, ev_c = sub.nonzero()
             n_e_sub = int(np.count_nonzero(eu_c < ev_c))
             n_v_sub = len(ii)
@@ -952,7 +969,7 @@ def compute_developable_macro_metric(
             e_edge = 0.0
             a = 0.0
         else:
-            if has_X:
+            if use_1d_guards:
                 if mu_np_once is not None:
                     e_spec = _centroid_1d_deficit(mu_np_once[ii], sub, mu_c_t=None)
                 else:

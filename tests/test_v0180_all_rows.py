@@ -682,7 +682,7 @@ def test_awkward_inputs(kind, dev):
 
 
 @devices
-@pytest.mark.parametrize("kw", [{"n_components": 3}, {"compression": 0.3}, {"n_neighbors": 70}, {"core": True}], ids=str)
+@pytest.mark.parametrize("kw", [{"compression": 0.3}, {"core": True}], ids=str)
 def test_options_outside_the_route_use_landmarks(kw, monkeypatch, dev):
     import meridian._allrows as R
     monkeypatch.setattr(R, "optimize_all_rows", lambda *a, **k: pytest.fail("unexpected route"))
