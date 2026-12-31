@@ -3,6 +3,8 @@
 [![PyPI](https://img.shields.io/pypi/v/meridian-embed.svg)](https://pypi.org/project/meridian-embed/)
 [![CI](https://github.com/openevidence/meridian/actions/workflows/ci.yml/badge.svg)](https://github.com/openevidence/meridian/actions/workflows/ci.yml)
 
+Part of [Panbiota](https://github.com/openevidence/panbiota) — OpenEvidence's open-source computational biology stack.
+
 https://github.com/user-attachments/assets/e0ce1ad6-e28f-4232-8fa7-b83f8a99a421
 
 **MERIDIAN** (`meridian-embed`) is a manifold embedding library for single-cell and tabular data with zero dataset-specific tuning knobs. It preserves local neighborhoods and global geometry in the same layout, unrolls curved manifolds without distorting flat clouds, and supports zero-drift out-of-sample projection and streaming updates from small tables up to multi-million-cell atlases.
