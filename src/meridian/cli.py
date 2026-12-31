@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import csv
 import pickle
 import sys
 import zipfile
@@ -25,42 +26,63 @@ def _validate_output_path(out_path: str) -> str:
 
 def _load_delimited(path: str, delimiter: str, has_header: bool = False) -> np.ndarray:
     """Load a numeric CSV/TSV matrix, skipping leading blank lines and explicit or auto-detected header rows."""
-    def _non_num_count(line_str: str) -> tuple[int, int]:
-        toks = [t.strip() for t in line_str.split(delimiter)]
+    def _split_tokens(line_str: str) -> list[str]:
+        rows = list(csv.reader([line_str], delimiter=delimiter))
+        return [t.strip() for t in (rows[0] if rows else [])]
+
+    def _non_num_count(toks: list[str]) -> int:
         bad = 0
         for t in toks:
             try:
                 float(t)
             except ValueError:
                 bad += 1
-        return bad, len(toks)
+        return bad
 
     first_idx = -1
     first_line = ""
     second_line = ""
-    with open(path, "r", encoding="utf-8") as fh:
+    with open(path, "r", encoding="utf-8-sig") as fh:
         for idx, line in enumerate(fh):
-            s = line.strip()
-            if not s:
+            raw = line.rstrip("\r\n")
+            if not raw.strip():
                 continue
             if first_idx < 0:
                 first_idx = idx
-                first_line = s
+                first_line = raw
             else:
-                second_line = s
+                second_line = raw
                 break
+
+    toks0 = _split_tokens(first_line) if first_idx >= 0 else []
+    toks1 = _split_tokens(second_line) if second_line else []
+    if len(toks0) >= 2:
+        lead0 = toks0[0].strip('"').strip("'").strip()
+        if lead0 == "" or lead0.lower().startswith("unnamed:"):
+            raise ValueError(
+                f"Detected a leading row-index column in {path!r} (e.g. pandas DataFrame.to_csv() default index=True). "
+                "Re-save without the index column (df.to_csv(..., index=False)) before running meridian."
+            )
 
     skip = (first_idx + 1) if (has_header and first_idx >= 0) else 0
     if not has_header and first_idx >= 0:
-        bad0, n0 = _non_num_count(first_line)
+        n0 = len(toks0)
+        bad0 = _non_num_count(toks0)
         if bad0 == n0 and n0 > 0:
             skip = first_idx + 1
-        elif bad0 > 0 and second_line:
-            bad1, n1 = _non_num_count(second_line)
+        elif bad0 > 0 and toks1:
+            n1 = len(toks1)
+            bad1 = _non_num_count(toks1)
             if bad1 == 0 and n1 > 0:
                 skip = first_idx + 1
+
+    if skip > 0 and toks1 and len(toks0) < len(toks1):
+        raise ValueError(
+            f"Header in {path!r} has fewer columns ({len(toks0)}) than data rows ({len(toks1)}), "
+            "indicating a leading row-index column (e.g. R write.table()). Drop row names before running meridian."
+        )
     try:
-        arr = np.loadtxt(path, delimiter=delimiter, dtype=np.float32, skiprows=skip)
+        arr = np.loadtxt(path, delimiter=delimiter, dtype=np.float32, skiprows=skip, encoding="utf-8-sig")
     except ValueError as exc:
         raise ValueError(
             f"Failed to parse numeric matrix from {path!r} (if the file contains a non-numeric row-name column, drop it first): {exc}"

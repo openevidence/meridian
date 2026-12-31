@@ -497,3 +497,115 @@ def test_v0320_r3_empty_sparse_query_nnz_gt_500k_shift_and_joint_partial_fit_zre
         mc = means[valid] - means[valid].mean(axis=0)
         cos_sim = float(np.sum(zc * mc) / (np.linalg.norm(zc) * np.linalg.norm(mc) + 1e-12))
         assert cos_sim > 0.99, f"_Z_ref misaligned after sparse joint partial_fit ({cap_kw}): cos_sim={cos_sim:.4f}"
+
+
+def test_v0321_cli_rejects_pandas_and_r_index_columns(tmp_path):
+    """Regression test: pandas df.to_csv() / TSV / Unnamed: 0 / R write.table() index columns must fail closed (rc=2)."""
+    import subprocess
+    import sys
+
+    rng = np.random.default_rng(7)
+    X = rng.normal(size=(40, 6)).astype(np.float32)
+
+    # 1. pandas default CSV (",0,1,...") and named header (",f0,f1,...")
+    p_pd_csv = tmp_path / "pandas_default.csv"
+    lines = ["," + ",".join(str(j) for j in range(6))] + [
+        f"{i}," + ",".join(f"{v:.5f}" for v in X[i]) for i in range(40)
+    ]
+    p_pd_csv.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    p_pd_named = tmp_path / "pandas_named.csv"
+    lines_n = ["," + ",".join(f"f{j}" for j in range(6))] + [
+        f"{i}," + ",".join(f"{v:.5f}" for v in X[i]) for i in range(40)
+    ]
+    p_pd_named.write_text("\n".join(lines_n) + "\n", encoding="utf-8")
+
+    # 2. pandas default TSV ("\t0\t1...") and named TSV ("\tf0\tf1...")
+    p_pd_tsv = tmp_path / "pandas_default.tsv"
+    lines_t = ["\t" + "\t".join(str(j) for j in range(6))] + [
+        f"{i}\t" + "\t".join(f"{v:.5f}" for v in X[i]) for i in range(40)
+    ]
+    p_pd_tsv.write_text("\n".join(lines_t) + "\n", encoding="utf-8")
+
+    p_pd_tsv_n = tmp_path / "pandas_named.tsv"
+    lines_tn = ["\t" + "\t".join(f"f{j}" for j in range(6))] + [
+        f"{i}\t" + "\t".join(f"{v:.5f}" for v in X[i]) for i in range(40)
+    ]
+    p_pd_tsv_n.write_text("\n".join(lines_tn) + "\n", encoding="utf-8")
+
+    # 3. Unnamed: 0 round-trip CSV and R write.table() (n-1 header columns)
+    p_unnamed = tmp_path / "unnamed.csv"
+    lines_u = ["Unnamed: 0," + ",".join(str(j) for j in range(6))] + [
+        f"{i}," + ",".join(f"{v:.5f}" for v in X[i]) for i in range(40)
+    ]
+    p_unnamed.write_text("\n".join(lines_u) + "\n", encoding="utf-8")
+
+    p_r_tsv = tmp_path / "r_table.tsv"
+    lines_r = ["\t".join(f"V{j+1}" for j in range(6))] + [
+        f"{i+1}\t" + "\t".join(f"{v:.5f}" for v in X[i]) for i in range(40)
+    ]
+    p_r_tsv.write_text("\n".join(lines_r) + "\n", encoding="utf-8")
+
+    # 3b. UTF-8-BOM Excel/pandas CSV & quoted-comma R write.table(sep=",")
+    p_bom_csv = tmp_path / "pandas_bom.csv"
+    p_bom_csv.write_text("\n".join(lines) + "\n", encoding="utf-8-sig")
+
+    p_r_qcomma = tmp_path / "r_qcomma.csv"
+    lines_rq = [",".join(f'"v,{j+1}"' for j in range(6))] + [
+        f"{i+1}," + ",".join(f"{v:.5f}" for v in X[i]) for i in range(40)
+    ]
+    p_r_qcomma.write_text("\n".join(lines_rq) + "\n", encoding="utf-8")
+
+    for bad_path in (p_pd_csv, p_pd_named, p_pd_tsv, p_pd_tsv_n, p_unnamed, p_r_tsv, p_bom_csv, p_r_qcomma):
+        for extra in ([], ["--has-header"]):
+            out = tmp_path / f"out_{bad_path.stem}_{len(extra)}.npy"
+            res = subprocess.run(
+                [sys.executable, "-m", "meridian", "embed", str(bad_path), "-o", str(out), "--device", "cpu", "--n-jobs", "1"] + extra,
+                capture_output=True, text=True,
+            )
+            assert res.returncode == 2, f"Expected rc=2 for {bad_path.name} {extra}, got {res.returncode}: {res.stderr}"
+            assert "index" in res.stderr.lower(), f"Expected actionable index error for {bad_path.name}: {res.stderr}"
+            assert "Traceback" not in res.stderr
+
+    # 4. Valid pandas index=False CSV, TSV, and headerless UTF-8-BOM CSV (row-0 conserved!) succeed
+    p_ok_str = tmp_path / "ok_named.csv"
+    p_ok_str.write_text(
+        ",".join(f"f{j}" for j in range(6)) + "\n"
+        + "\n".join(",".join(f"{v:.5f}" for v in X[i]) for i in range(40)) + "\n",
+        encoding="utf-8",
+    )
+    p_ok_num = tmp_path / "ok_num.tsv"
+    p_ok_num.write_text(
+        "\t".join(str(j) for j in range(6)) + "\n"
+        + "\n".join("\t".join(f"{v:.5f}" for v in X[i]) for i in range(40)) + "\n",
+        encoding="utf-8",
+    )
+    p_ok_bom = tmp_path / "ok_headerless_bom.csv"
+    p_ok_bom.write_text(
+        "\n".join(",".join(f"{v:.5f}" for v in X[i]) for i in range(40)) + "\n",
+        encoding="utf-8-sig",
+    )
+    out_ok1 = tmp_path / "ok1.npy"
+    r1 = subprocess.run(
+        [sys.executable, "-m", "meridian", "embed", str(p_ok_str), "-o", str(out_ok1), "--device", "cpu", "--n-jobs", "1"],
+        capture_output=True, text=True,
+    )
+    assert r1.returncode == 0, r1.stderr
+    assert np.load(out_ok1).shape == (40, 2)
+
+    out_ok2 = tmp_path / "ok2.npy"
+    r2 = subprocess.run(
+        [sys.executable, "-m", "meridian", "embed", str(p_ok_num), "-o", str(out_ok2), "--device", "cpu", "--n-jobs", "1", "--has-header"],
+        capture_output=True, text=True,
+    )
+    assert r2.returncode == 0, r2.stderr
+    assert np.load(out_ok2).shape == (40, 2)
+
+    out_ok3 = tmp_path / "ok3.npy"
+    r3 = subprocess.run(
+        [sys.executable, "-m", "meridian", "embed", str(p_ok_bom), "-o", str(out_ok3), "--device", "cpu", "--n-jobs", "1"],
+        capture_output=True, text=True,
+    )
+    assert r3.returncode == 0, r3.stderr
+    assert np.load(out_ok3).shape == (40, 2)
+

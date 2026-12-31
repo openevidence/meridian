@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.32.1 — 2026-12-30
+
+- **CLI CSV/TSV row-index safety (`src/meridian/cli.py`):** Fails closed (`rc=2`) with an actionable `index=False` error when a `.csv`/`.tsv` file contains a leading unnamed row-index column (such as pandas `DataFrame.to_csv()` default `index=True`, `Unnamed: 0`, or R `write.table()` `n - 1` header rows), preventing numeric row indices from being silently embedded as a coordinate. All embedding algorithms, C++/CUDA kernels, and APIs are byte-identical to `0.32.0`.
+
 ## 0.32.0 — 2026-12-30
 
 ### Native Sparse CSR Exact k-NN, Generalized All-Rows (`n_neighbors > 64` & 3-D/`n-D`), Ultra-Rare Subpopulation Coverage & `scikit-learn` `Pipeline.transform()`
